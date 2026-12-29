@@ -18,6 +18,7 @@ use crate::tensor::{DType, Device, Tensor};
 use crate::tokenizer::{Language, Readings, TextFeatures};
 
 pub mod bert;
+pub mod cmudict;
 pub mod g2p_en;
 #[cfg(feature = "enable_jp")]
 pub mod g2p_jp;
@@ -889,6 +890,12 @@ impl EnSentence {
             match word {
                 EnWord::Word(word) => {
                     if let Some(v) = dict::en_word_dict(word) {
+                        for ph in v {
+                            self.phones.push(Cow::Borrowed(ph));
+                            self.phones_ids.push(get_phone_symbol(symbols, ph));
+                        }
+                    } else if let Some(v) = cmudict::phonemes(word) {
+                        // The pronouncing dictionary, before the neural model.
                         for ph in v {
                             self.phones.push(Cow::Borrowed(ph));
                             self.phones_ids.push(get_phone_symbol(symbols, ph));
