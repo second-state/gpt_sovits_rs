@@ -377,7 +377,8 @@ impl G2PWModel {
             device,
             dtype,
             path.display().to_string(),
-        );
+        )
+        .keep_half();
         let model = Self {
             bert: BertEncoder::load(&mut w, "bert.", heads, 0)?,
             pos_classifier: Linear::load(&mut w, "pos_classifier")?,

@@ -80,6 +80,22 @@ impl MlxArray {
         Self::from_raw(ptr)
     }
 
+    /// Create a float16 array from little-endian IEEE half-precision values,
+    /// two bytes each. MLX copies them, so they need not be aligned.
+    pub fn from_f16(bytes: &[u8], shape: &[i32]) -> Self {
+        debug_assert_eq!(bytes.len() as i32, 2 * shape.iter().product::<i32>());
+        let ptr = unsafe {
+            ffi::mlx_array_new_data(
+                bytes.as_ptr() as *const _,
+                shape.as_ptr(),
+                shape.len() as i32,
+                ffi::mlx_dtype::MLX_FLOAT16,
+            )
+        };
+        debug_assert!(!ptr.is_null(), "mlx_array_new_data failed");
+        Self::from_raw(ptr)
+    }
+
     /// Create array from an i64 slice with the given shape.
     pub fn from_i64(data: &[i64], shape: &[i32]) -> Self {
         let ptr = unsafe {

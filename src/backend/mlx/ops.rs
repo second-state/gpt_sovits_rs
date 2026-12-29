@@ -83,6 +83,23 @@ pub fn matmul(a: &MlxArray, b: &MlxArray) -> MlxArray {
     res
 }
 
+/// `a @ b + c` as one operation.
+pub fn addmm(c: &MlxArray, a: &MlxArray, b: &MlxArray) -> MlxArray {
+    let mut res = MlxArray::empty();
+    check(unsafe {
+        ffi::mlx_addmm(
+            &mut res.ptr,
+            c.ptr,
+            a.ptr,
+            b.ptr,
+            1.0,
+            1.0,
+            default_stream(),
+        )
+    });
+    res
+}
+
 // ---------------------------------------------------------------------------
 // Shape manipulation
 // ---------------------------------------------------------------------------
@@ -157,6 +174,31 @@ pub fn slice(a: &MlxArray, start: &[i32], stop: &[i32], strides: &[i32]) -> MlxA
             start.len(),
             stop.as_ptr(),
             stop.len(),
+            strides.as_ptr(),
+            strides.len(),
+            default_stream(),
+        )
+    });
+    res
+}
+
+/// `a` with rows `start..start + update.shape[0]` replaced by `update`.
+/// MLX writes into `a`'s own buffer when nothing else holds `a`.
+pub fn set_rows(a: &MlxArray, start: i32, update: &MlxArray) -> MlxArray {
+    let mut to = a.shape();
+    let (mut from, strides) = (vec![0; to.len()], vec![1; to.len()]);
+    from[0] = start;
+    to[0] = start + update.shape()[0];
+    let mut res = MlxArray::empty();
+    check(unsafe {
+        ffi::mlx_slice_update(
+            &mut res.ptr,
+            a.ptr,
+            update.ptr,
+            from.as_ptr(),
+            from.len(),
+            to.as_ptr(),
+            to.len(),
             strides.as_ptr(),
             strides.len(),
             default_stream(),

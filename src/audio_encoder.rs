@@ -251,8 +251,12 @@ impl CnHubert {
             .gelu_erf()
             .transpose(1, 2);
         let mut x = self.encoder_norm.forward(&(projected + positions));
-        for layer in &self.layers {
+        for (i, layer) in self.layers.iter().enumerate() {
             x = layer.forward(&x);
+            // As in `BertEncoder::forward`: bounds the widened weights.
+            if i % 4 == 3 {
+                x.eval();
+            }
         }
         x
     }

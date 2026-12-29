@@ -926,6 +926,14 @@ impl Tensor {
         Tensor::from_mlx(crate::backend::mlx::array::MlxArray::from_i64(data, &shape))
     }
 
+    /// A half-precision tensor from little-endian IEEE half-precision values.
+    pub fn from_half_bytes(bytes: &[u8]) -> Self {
+        let shape = [(bytes.len() / 2) as i32];
+        Tensor::from_mlx(crate::backend::mlx::array::MlxArray::from_f16(
+            bytes, &shape,
+        ))
+    }
+
     pub fn from_slice_i32(data: &[i32]) -> Self {
         let shape = [data.len() as i32];
         Tensor::from_mlx(crate::backend::mlx::array::MlxArray::from_i32(data, &shape))
@@ -1761,6 +1769,33 @@ impl Tensor {
         ))
     }
 
+    /// This tensor with rows `start..` replaced by `rows`, written in place
+    /// when this is the only handle to it.
+    pub fn set_rows(&self, start: i64, rows: &Tensor) -> Self {
+        Tensor::from_mlx(crate::backend::mlx::ops::set_rows(
+            &self.inner,
+            start as i32,
+            &rows.inner,
+        ))
+    }
+
+    /// Whether [`Tensor::attend_rows`] can be used: a float32 model with
+    /// heads 32 wide on the GPU.
+    pub fn attends_rows(dtype: DType, head_dim: i64) -> bool {
+        dtype == DType::Float32 && head_dim == 32 && crate::backend::mlx::stream::using_gpu()
+    }
+
+    /// Attention of one query over the first `len` rows of a key/value
+    /// table, `[capacity, 2 * dim]` with a position's key then its value in
+    /// each row. `query` starts with the `dim` query values. Returns `[dim]`.
+    pub fn attend_rows(query: &Tensor, rows: &Tensor, len: i64) -> Self {
+        Tensor::from_mlx(crate::backend::mlx::kernel::attend(
+            &query.inner,
+            &rows.inner,
+            len as i32,
+        ))
+    }
+
     /// MLX builds no autograd graph, so there is nothing to hold.
     pub fn no_grad_guard() -> impl Drop {
         struct Nothing;
@@ -1774,6 +1809,16 @@ impl Tensor {
 /// Operations written once in terms of the backend primitives above.
 #[allow(missing_docs)]
 impl Tensor {
+    /// Compute the tensor now and wait for it. MLX otherwise only records
+    /// operations until a value is read, and when it then runs a long
+    /// recording it allocates every intermediate result up front. Calling
+    /// this between the stages of a large computation lets each stage reuse
+    /// the buffers of the one before. libtorch computes as it goes.
+    pub fn eval(&self) {
+        #[cfg(feature = "mlx")]
+        self.inner.eval();
+    }
+
     /// A tensor of `shape` holding `data` in row-major order.
     pub fn from_f32(data: &[f32], shape: &[i64]) -> Self {
         debug_assert_eq!(data.len() as i64, shape.iter().product::<i64>());
@@ -1788,6 +1833,32 @@ impl Tensor {
 
     /// `x @ W^T + b` for a `[out, in]` weight.
     pub fn linear(&self, weight: &Tensor, bias: Option<&Tensor>) -> Self {
+        // A single vector, as in each step of autoregressive decoding, has
+        // a kernel of its own on the MLX GPU.
+        #[cfg(feature = "mlx")]
+        if let (Some(bias), &[rows, n]) = (bias, &weight.size()[..]) {
+            if self.numel() == n
+                && n % 128 == 0
+                && rows >= 8
+                && self.kind() == DType::Float32
+                && crate::backend::mlx::stream::using_gpu()
+            {
+                let mut shape = self.size();
+                *shape.last_mut().expect("a vector has an axis") = rows;
+                let out =
+                    crate::backend::mlx::kernel::matvec(&weight.inner, &self.inner, &bias.inner);
+                return Tensor::from_mlx(out).view(&shape);
+            }
+            // Otherwise the bias goes into the product: same values, one
+            // pass over the result fewer.
+            if self.dim() >= 2 {
+                return Tensor::from_mlx(crate::backend::mlx::ops::addmm(
+                    &bias.inner,
+                    &self.inner,
+                    &weight.tr().inner,
+                ));
+            }
+        }
         let out = self.matmul(&weight.tr());
         match bias {
             Some(b) => &out + b,
@@ -1796,7 +1867,37 @@ impl Tensor {
     }
 
     pub fn leaky_relu(&self, slope: f64) -> Self {
+        #[cfg(feature = "mlx")]
+        if crate::backend::mlx::stream::using_gpu() {
+            let slope = crate::backend::mlx::array::MlxArray::scalar_f32(slope as f32);
+            if let Some(out) = crate::backend::mlx::kernel::leaky_relu(&self.inner, &slope) {
+                return Tensor::from_mlx(out);
+            }
+        }
         self.maximum(&(self * slope))
+    }
+
+    /// The mean of `parts` followed by a leaky ReLU.
+    pub fn mean_leaky_relu(parts: &[Tensor], slope: f64) -> Self {
+        let scale = 1.0 / parts.len() as f64;
+        #[cfg(feature = "mlx")]
+        if let ([a, b, c], true) = (parts, crate::backend::mlx::stream::using_gpu()) {
+            use crate::backend::mlx::array::MlxArray;
+            let (scale, slope) = (
+                MlxArray::scalar_f32(scale as f32),
+                MlxArray::scalar_f32(slope as f32),
+            );
+            if let Some(out) = crate::backend::mlx::kernel::sum3_leaky_relu(
+                &a.inner, &b.inner, &c.inner, &scale, &slope,
+            ) {
+                return Tensor::from_mlx(out);
+            }
+        }
+        let mut sum = parts[0].shallow_clone();
+        for part in &parts[1..] {
+            sum += part;
+        }
+        (sum * scale).leaky_relu(slope)
     }
 
     /// `log(1 + exp(x))` without overflow for large inputs.
@@ -2134,9 +2235,15 @@ impl Tensor {
 #[cfg(feature = "mlx")]
 impl Tensor {
     /// GELU in its tanh approximation (`nn.GELU(approximate="tanh")`).
-    /// MLX has no single kernel for it; the cube is written as products
-    /// because a general power is much slower.
+    /// MLX has no single kernel for it, so on the GPU a custom one computes
+    /// it in one pass. Elsewhere the cube is written as products because a
+    /// general power is much slower.
     pub fn gelu_tanh_fused(&self) -> Self {
+        if crate::backend::mlx::stream::using_gpu() {
+            if let Some(out) = crate::backend::mlx::kernel::gelu_tanh(&self.inner) {
+                return Tensor::from_mlx(out);
+            }
+        }
         let cube = &(self * self) * self;
         let inner = (self + cube * 0.044715) * (2.0 / std::f64::consts::PI).sqrt();
         self * (inner.tanh() + 1.0) * 0.5
@@ -2144,6 +2251,88 @@ impl Tensor {
 }
 
 // ===== end of ops added for cfm =====
+
+// ===== convolutions in the backend's own layout =====
+
+#[cfg(feature = "tch-backend")]
+impl Tensor {
+    /// 1D convolution in the backend's layout, which for libtorch is
+    /// PyTorch's: input `[N, C, L]`, weight `[O, C / groups, K]`.
+    pub fn conv1d_native(
+        &self,
+        weight: &Tensor,
+        stride: i64,
+        padding: i64,
+        dilation: i64,
+        groups: i64,
+    ) -> Self {
+        self.conv1d(weight, None, &[stride], &[padding], &[dilation], groups)
+    }
+}
+
+#[cfg(feature = "mlx")]
+impl Tensor {
+    /// 1D convolution in the backend's layout, which for MLX is channels
+    /// last: input `[N, L, C]`, weight `[O, K, C / groups]`. Nothing is
+    /// transposed or copied when both are stored that way.
+    pub fn conv1d_native(
+        &self,
+        weight: &Tensor,
+        stride: i64,
+        padding: i64,
+        dilation: i64,
+        groups: i64,
+    ) -> Self {
+        Tensor::from_mlx(crate::backend::mlx::ops::conv1d(
+            &self.inner,
+            &weight.inner,
+            stride as i32,
+            padding as i32,
+            dilation as i32,
+            groups as i32,
+        ))
+    }
+
+    /// Transposed 1D convolution on `[N, L, C]` with an MLX-layout weight
+    /// `[O, K, C]`.
+    pub fn conv_transpose1d_native(&self, weight: &Tensor, stride: i64, padding: i64) -> Self {
+        Tensor::from_mlx(crate::backend::mlx::ops::conv_transpose1d(
+            &self.inner,
+            &weight.inner,
+            stride as i32,
+            padding as i32,
+            1,
+            1,
+        ))
+    }
+
+    /// `(self + bias).leaky_relu(slope)` with `bias` along the last axis.
+    pub fn bias_leaky_relu(&self, bias: &Tensor, slope: f64) -> Self {
+        if crate::backend::mlx::stream::using_gpu() {
+            let slope = crate::backend::mlx::array::MlxArray::scalar_f32(slope as f32);
+            if let Some(out) =
+                crate::backend::mlx::kernel::bias_leaky_relu(&self.inner, &bias.inner, &slope)
+            {
+                return Tensor::from_mlx(out);
+            }
+        }
+        (self + bias).leaky_relu(slope)
+    }
+
+    /// `self + bias + other` with `bias` along the last axis.
+    pub fn bias_add(&self, bias: &Tensor, other: &Tensor) -> Self {
+        if crate::backend::mlx::stream::using_gpu() {
+            if let Some(out) =
+                crate::backend::mlx::kernel::bias_add(&self.inner, &bias.inner, &other.inner)
+            {
+                return Tensor::from_mlx(out);
+            }
+        }
+        self + bias + other
+    }
+}
+
+// ===== end of convolutions in the backend's own layout =====
 
 #[cfg(test)]
 mod tests {

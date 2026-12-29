@@ -183,8 +183,14 @@ impl BertEncoder {
         let ids = Tensor::from_i64(ids, &[1, len as i64]).to_device(self.device);
         let x = self.word.forward(&ids) + self.position.narrow(0, 0, len as i64) + &self.token_type;
         let mut x = self.embedding_norm.forward(&x);
-        for layer in &self.layers {
+        for (i, layer) in self.layers.iter().enumerate() {
             x = layer.forward(&x, self.heads);
+            // The weights are widened as they are used (`Weights::keep_half`).
+            // Computing every few layers lets go of the widened copies
+            // before the next ones are made.
+            if i % 4 == 3 {
+                x.eval();
+            }
         }
         Ok(x)
     }
@@ -242,7 +248,8 @@ impl BertFeatures {
             device,
             dtype,
             path.display().to_string(),
-        );
+        )
+        .keep_half();
         let encoder = BertEncoder::load(&mut w, "bert.", heads, Self::SKIPPED_LAYERS)?;
         // The pooler and the masked-language-model head are not used.
         w.discard("bert.pooler.");

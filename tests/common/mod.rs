@@ -78,11 +78,12 @@ pub fn checkpoint(models: &std::path::Path, file: &str) -> Checkpoint {
     load_checkpoint(&models.join(file)).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Read a checkpoint and hand out its tensors in fp32 on the test device.
+/// Read a checkpoint and hand out its tensors for an fp32 model on the test
+/// device, stored the way `GptSovitsModel::from_files` stores them.
 pub fn weights(models: &std::path::Path, file: &str) -> (Weights, serde_json::Value) {
     let c = checkpoint(models, file);
     (
-        Weights::new(c.tensors, device(), DType::Float32, file),
+        Weights::new(c.tensors, device(), DType::Float32, file).keep_half(),
         c.config,
     )
 }
