@@ -1,5 +1,8 @@
 # GPT-SoVITS - Rust CLI tools
 
+[![Crates.io](https://img.shields.io/crates/v/gpt_sovits_rs.svg)](https://crates.io/crates/gpt_sovits_rs)
+[![License](https://img.shields.io/crates/l/gpt_sovits_rs.svg)](https://crates.io/crates/gpt_sovits_rs)
+
 Pure Rust inference for [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS) few-shot voice cloning. Give it a 3 to 10 second reference clip and its transcript, and it speaks Chinese, English or mixed text in that voice.
 
 - **No Python, TorchScript or ONNX at run time.** Every network is implemented in Rust and reads the original upstream checkpoints (`.ckpt`, `.pth`, `.bin`) directly.
@@ -70,6 +73,8 @@ curl -X POST http://127.0.0.1:8080/v1/audio/speech \
 
 Run from the repository (or a release archive), the server registers the six voices of `voices/`.
 
+For streaming responses, start the server with `--version v2ProPlus`: it sends audio while a sentence is still being generated. See [Streaming](#streaming).
+
 ## Reference
 
 ### Models
@@ -77,7 +82,7 @@ Run from the repository (or a release archive), the server registers the six voi
 | Version | Decoder | Output | Notes |
 |---------|---------|--------|-------|
 | `v2Pro` | VITS (flow + HiFi-GAN) | 32 kHz | Fastest |
-| `v2ProPlus` | VITS, wider generator | 32 kHz | Streams within a sentence |
+| `v2ProPlus` | VITS, wider generator | 32 kHz | Streams within a sentence: the version to run for [streaming](#streaming) |
 | `v4` | Flow matching, 32 steps | 48 kHz | |
 | `v5dev` | Flow matching, 32 steps with guidance | 48 kHz | Slowest |
 | `v5turbo` | Flow matching, 4 steps | 48 kHz | Distilled V5. Default of the tools: closest to the reference voice at 1.8 times the time of `v2ProPlus` |
@@ -92,7 +97,7 @@ models/GPT-SoVITS/
 ├── chinese-hubert-base/pytorch_model.bin       CNHuBERT
 ├── chinese-roberta-wwm-ext-large/pytorch_model.bin
 ├── GPT-SoVITS-G2PW/model.safetensors           Chinese polyphones (optional)
-├── mini-bart-g2p/model.safetensors             English words outside the dictionary
+├── mini-bart-g2p/model.safetensors             English words outside the built-in dictionary
 ├── sv/pretrained_eres2netv2w24s4ep4.ckpt       speaker encoder (v2Pro, v2ProPlus)
 ├── v2Pro/s2Gv2Pro.pth, v2Pro/s2Gv2ProPlus.pth
 ├── gsv-v4-pretrained/s2Gv4.pth, vocoder.pth
@@ -190,7 +195,7 @@ The model stays loaded and requests are served one at a time.
 | `response_format` | `wav` | `wav`, `pcm`, `mp3`, `flac`, `ogg` or `opus` |
 | `speed` | `1.0` | 0.25 to 4.0 |
 | `language` | `auto` | `auto`, `chinese`, `english`, `japanese`, or the code `zh`, `en`, `ja`. `zh-TW` reads Chinese with Taiwan's readings and `zh-CN` with the Mainland's; without a region the voice decides |
-| `stream` | `false` | Server-sent events; requires `response_format: "pcm"` |
+| `stream` | `false` | Server-sent events; requires `response_format: "pcm"`. Run the server with `--version v2ProPlus` for it: see [Streaming](#streaming) |
 | `stream_frames` | | 1 to 64: with `stream`, send audio every N × 80 ms. `v2Pro` and `v2ProPlus` only |
 | `max_pause_ms` | off | Shorten pauses longer than this |
 | `audio_sample` | | Base64 WAV (3 to 10 s) to clone for this request |
@@ -209,14 +214,6 @@ The request takes the fields of the [qwen3_tts_rs](https://github.com/second-sta
 - **Style controls are rejected**, as qwen3_tts_rs rejects them for a cloned voice. The delivery comes from the reference clip. `max_pause_ms` and `speed` work.
 
 `pcm` is 16-bit little-endian mono at the model's rate (32 or 48 kHz). MP3 is resampled to 44.1 kHz and Opus to 48 kHz.
-
-Streaming sends `speech.audio.delta` events whose `delta` is base64 PCM, then `speech.audio.done`:
-
-```bash
-curl -N -X POST http://127.0.0.1:8080/v1/audio/speech \
-  -H "Content-Type: application/json" \
-  -d '{"input":"你好，这是流式语音合成的测试。","voice":"yating","response_format":"pcm","stream":true}'
-```
 
 Cloning a voice in one request:
 
@@ -237,15 +234,48 @@ Errors come back in OpenAI's error format with status 400 for bad requests.
 
 ### Streaming
 
-The v2Pro family streams within a sentence: audio starts after the first 20 semantic tokens (0.8 s of speech) and continues in pieces. The SoVITS encoders attend over the whole sentence, so the pieces are decoded from the tokens received so far and joined with a short crossfade. The last piece is identical to non-streamed output for the same seed; earlier ones differ slightly from it.
+**For streaming responses, run the server with `--version v2ProPlus`.** That version sends audio while a sentence is still being generated, so the first audio arrives in under a second. The default, `v5turbo`, sends nothing until a whole piece of text is finished.
 
-The flow-matching versions (v4, V5) stream sentence by sentence.
+```bash
+./scripts/download_models.sh models/GPT-SoVITS v2ProPlus
+./target/release/api_server models/GPT-SoVITS --version v2ProPlus --port 8080
+
+curl -N -X POST http://127.0.0.1:8080/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Hello, this is a streaming test. The first audio should arrive quickly.","voice":"claire","response_format":"pcm","stream":true}'
+```
+
+A request with `"stream": true` and `"response_format": "pcm"` gets a `text/event-stream` response, in the format the [qwen3_tts_rs](https://github.com/second-state/qwen3_tts_rs) and [kitten_tts_rs](https://github.com/second-state/kitten_tts_rs) servers use:
+
+```
+data: {"type":"speech.audio.delta","delta":"<base64 PCM>"}
+data: {"type":"speech.audio.delta","delta":"<base64 PCM>"}
+data: {"type":"speech.audio.done"}
+```
+
+- **Audio format:** each `delta` is 16-bit little-endian mono PCM, base64-encoded. The rate is the model's: **32 kHz for `v2Pro` and `v2ProPlus`**, 48 kHz for `v4`, `v5dev` and `v5turbo`. The stream does not state the rate, so set it in the client.
+- **Piece size:** `v2ProPlus` sends 0.8 s of audio first and then 1.6 s at a time. `stream_frames` N changes that to N × 80 ms.
+- **Errors:** a bad request (unknown voice, a format other than `pcm`) is refused with status 400 before the stream starts. If synthesis fails later, an event `{"type":"error","error":"<message>"}` comes before `speech.audio.done`.
+
+How the versions differ, for the same four short sentences (28 words, 11.5 s of audio) with libtorch on the CPU of an Apple M4 Pro:
+
+| Version | First audio after | Events |
+|---------|-------------------|--------|
+| `v2ProPlus` | 0.8 s | 8 pieces, about one per second |
+| `v5turbo` | 7.2 s | 1 piece of 11.2 s |
+
+With MLX on the same machine's GPU, `v2ProPlus` sends the first audio 0.3 to 0.4 s after the request, for each of the six default voices.
+
+- **`v2Pro`, `v2ProPlus`:** audio starts after the first 20 semantic tokens (0.8 s of speech) and continues in pieces. The SoVITS encoders attend over the whole sentence, so the pieces are decoded from the tokens received so far and joined with a short crossfade. The last piece is identical to non-streamed output for the same seed; earlier ones differ slightly from it.
+- **`v4`, `v5dev`, `v5turbo`:** the text is grouped into pieces of up to 50 words (50 characters for Chinese), and each piece is sent when it is finished. Streaming still works, but it only helps on long texts.
+
+A deployment runs `v2ProPlus` when it is created with `deploy/create.sh <folder> models/GPT-SoVITS --version v2ProPlus`. With `--version v2ProPlus,v5turbo` it holds both, and `VERSION` in its `server.env` switches between them.
 
 ### Voices and accents
 
 A voice is a clip of 3 to 10 seconds with its transcript: `<name>.wav` and `<name>.txt` in the `--voices` directory. There are no built-in speakers and no voice ids of the model's own. An optional `<name>.lang` holds the voice's language tag, and a file called `default` names the voice that answers to OpenAI's voice names.
 
-The repository's `voices/` folder holds six default voices, made from open corpora (VCTK, CC BY 4.0, and Common Voice, CC0); [`voices/README.md`](voices/README.md) names the recordings and their licenses:
+The repository's `voices/` folder holds six default voices, four English ones made from an open corpus (VCTK, CC BY 4.0) and two Taiwanese Mandarin ones recorded from ElevenLabs voices; [`voices/README.md`](voices/README.md) names the recordings and the terms they come under:
 
 | Voice | | |
 |-------|---|---|
@@ -445,6 +475,7 @@ These are in the text front end, which predates this rewrite and was kept:
 - Mandarin tone sandhi is not applied after g2pW (不, 一, third-tone pairs, neutral tones). In a 10-sentence comparison, 12 of 274 phonemes differed from upstream in tone.
 - g2pW sees the whole sentence where upstream splits into clauses and applies a correction dictionary; a few polyphones (会 in 一会儿, 和) can come out differently.
 - English text carries a space symbol between words and maps `?` to `.`, which upstream does not.
+- English words are looked up in CMUdict before the neural model reads them, as upstream does. Upstream also chooses between the two readings of about 370 words such as "use" and "record" from their part of speech, and reads capitalized words from a dictionary of names; here such a word always gets one reading (the dictionary's first, or the usual one for a few common words such as "lead", "live" and "read"), and names outside CMUdict go to the neural model.
 
 The neural networks themselves match upstream to the precision in the table.
 
@@ -454,19 +485,19 @@ The neural networks themselves match upstream to the precision in the table.
 cargo run --release --example benchmark -- models/GPT-SoVITS --version v5turbo --runs 3
 ```
 
-reports load time, voice preparation, and per-stage time (text front end, token generation, decoding).
+reports load time, voice preparation, and per-stage time (text front end, token generation, decoding). With `--memory` it also prints the memory the process holds after each stage and the highest it has been.
 
 Apple M4 Pro, FP32, one 6.8 s Chinese sentence (170 semantic tokens), best of 3 runs. RTF is synthesis time over audio duration; lower is faster.
 
 | Version | libtorch CPU | MLX Metal |
 |---------|--------------|-----------|
-| `v2Pro` | RTF 0.22 | RTF 0.11 |
-| `v2ProPlus` | RTF 0.24 | RTF 0.13 |
-| `v5turbo` | RTF 0.52 | RTF 0.24 |
-| `v4` | RTF 2.35 | RTF 1.05 |
-| `v5dev` | RTF 4.06 | RTF 1.95 |
+| `v2Pro` | RTF 0.22 | RTF 0.08 |
+| `v2ProPlus` | RTF 0.24 | RTF 0.10 |
+| `v5turbo` | RTF 0.52 | RTF 0.21 |
+| `v4` | RTF 2.35 | RTF 1.00 |
+| `v5dev` | RTF 4.06 | RTF 1.86 |
 
-Token generation runs at about 158 tokens/s on the libtorch CPU and 293 tokens/s on Metal (25 tokens are one second of speech). Loading takes 3 to 4 seconds and preparing a voice 0.1 to 0.4 seconds. With `--stream`, `v2ProPlus` produced its first audio after 0.3 to 0.5 seconds.
+Token generation runs at about 160 tokens/s on the libtorch CPU and 455 tokens/s on Metal (25 tokens are one second of speech). Loading takes about 1 second on Metal and 1.5 on the libtorch CPU, and preparing a voice 0.1 to 0.4 seconds. On Metal the process holds 1.8 GB (`v2ProPlus`) to 2.3 GB (`v5turbo`) once loaded and at most 2.5 to 2.9 GB while it works. With `--stream`, `v2ProPlus` produced its first audio after 0.3 to 0.5 seconds.
 
 ## Architecture
 
@@ -486,6 +517,44 @@ All model code is written once against a unified `Tensor` type (`src/tensor.rs`)
 ## License
 
 MIT. The GPT-SoVITS models are released under the MIT license by their authors; g2pW and mini-bart-g2p carry their own licenses (see their repositories).
+
+The English pronouncing dictionary compiled into the binaries (`resource/cmudict.txt`) is derived from [CMUdict](http://www.speech.cs.cmu.edu/cgi-bin/cmudict), which has its own license:
+
+```
+Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+   The contents of this file are deemed to be source code.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in
+   the documentation and/or other materials provided with the
+   distribution.
+
+This work was supported in part by funding from the Defense Advanced
+Research Projects Agency, the Office of Naval Research and the National
+Science Foundation of the United States of America, and by member
+companies of the Carnegie Mellon Sphinx Speech Consortium. We acknowledge
+the contributions of many volunteers to the expansion and improvement of
+this dictionary.
+
+THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND
+ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY
+NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## Credits
 

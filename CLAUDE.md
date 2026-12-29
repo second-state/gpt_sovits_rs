@@ -85,11 +85,12 @@ v4/V5:   tokens + phonemes + style ─► enc_p ─► bridge/WaveNet ─► DiT
 - `build.rs` — builds the `mlx-c` submodule with CMake for the `mlx` feature (or links `MLX_C_PREBUILT`).
 - `.cargo/config.toml` — `RUST_TEST_THREADS=1`; MLX is not thread-safe.
 - `resource/` — phoneme table, dictionaries, the pest grammar and tokenizers compiled into the binary.
-- `voices/` — the six default voices (`<name>.wav` + `<name>.txt`, `<name>.lang` for the two Taiwanese ones, `default` naming the default voice). `tts`, `api_server` and `deploy/create.sh` use this folder unless told otherwise. The clips come from open corpora (VCTK, CC BY 4.0; Common Voice zh-TW, CC0) and `voices/README.md` carries the attribution: keep it in step with the clips. Do not add clips made with a commercial TTS service; their terms usually forbid it.
+- `voices/` — the six default voices (`<name>.wav` + `<name>.txt`, `<name>.lang` for the two Taiwanese ones, `default` naming the default voice). `tts`, `api_server` and `deploy/create.sh` use this folder unless told otherwise. The four English clips come from an open corpus (VCTK, CC BY 4.0). The two Taiwanese clips were recorded from ElevenLabs voices (`eleven_v3`), which the repository owner chose over open-corpus clips; they are not under an open license. `voices/README.md` says where every clip comes from and under what terms: keep it in step with the clips.
 - `reference_audio/` — three more clips, for the tests (the golden tensors were made from `vivian_zh.wav`) and the `voice_clone` examples.
 - `scripts/make_golden*.py` — write reference tensors from the upstream PyTorch code for the parity tests.
 - `scripts/download_models.sh` — fetch the checkpoints of the named versions (`--check` only tests the URLs).
 - `scripts/compare_frontend.py` — run upstream's text cleaner on sample sentences, to compare phonemes.
+- `scripts/make_cmudict.py` — write `resource/cmudict.txt`, the English pronouncing dictionary, from the dictionaries of an upstream checkout.
 - `scripts/make_voice_clip.py` — cut the silence from recordings of one speaker, join them and set the level: how the clips in `voices/` were made.
 - `scripts/make_reference_voices.sh` — record a reference clip per voice of another OpenAI-compatible TTS service (`TTS_ENDPOINT`, `TTS_MODEL`, `TTS_API_KEY`). Only for services whose terms allow it.
 - `deploy/` — `create.sh` assembles a self-contained MLX deployment folder (binaries, Metal library, model files of the chosen versions, voices) with `start.sh`, `status.sh`, `stop.sh`, `settings.sh` and a README made from `README.template.md`, as in qwen3_tts_rs. A deployment gets the voices of `voices/` unless `--voices` names another folder.
@@ -108,15 +109,15 @@ The unified `Tensor`, `Device`, `DType`, `Precision`. `Precision::Auto` resolves
 
 ### `src/weights.rs`, `src/weights/pickle.rs`
 
-A safe reader for torch zip checkpoints. `pickle.rs` interprets the pickle stream without executing anything: only `collections.OrderedDict`, tensor storages and `torch._utils._rebuild_tensor_v2` are given meaning, and every other callable becomes an inert value. `weights.rs` reads the storages (FP16 converts to FP32 on the host), handles the version bytes fine-tuned SoVITS files carry in place of the zip signature, reads safetensors too, and hands tensors to layers through `Weights`. `Weights::finish` fails if a tensor was never claimed, which catches mismatches between a checkpoint and the model code. Weight norm is fused on the host at load.
+A safe reader for torch zip checkpoints. `pickle.rs` interprets the pickle stream without executing anything: only `collections.OrderedDict`, tensor storages and `torch._utils._rebuild_tensor_v2` are given meaning, and every other callable becomes an inert value. `weights.rs` maps the file into memory and reads the storages (a half-precision tensor stays in the mapped file as `HalfData` until a layer claims it, so loading costs no heap), handles the version bytes fine-tuned SoVITS files carry in place of the zip signature, reads safetensors too, and hands tensors to layers through `Weights`. `Weights::finish` fails if a tensor was never claimed, which catches mismatches between a checkpoint and the model code. Weight norm is fused on the host at load. `Weights::keep_half` leaves half-precision tensors in half precision on the MLX device (see Implementation Notes).
 
 ### `src/layers.rs`
 
-`Linear`, `Embedding`, `LayerNorm`, `Conv1d`, `ConvTranspose1d`, `Conv2d`, `BatchNorm` (folded into an affine at load).
+`Linear`, `Embedding`, `LayerNorm`, `Conv1d`, `ConvTranspose1d`, `Conv2d`, `BatchNorm` (folded into an affine at load). The 1D convolutions hold their weights in the backend's own layout and have `forward_native` variants that take and return it (`[N, L, C]` on MLX, `to_native`/`from_native` convert), which the HiFi-GAN uses from end to end.
 
 ### `src/tokenizer.rs`, `src/text/`
 
-The text front end: language segmentation, number reading, g2p (pinyin with g2pW polyphone disambiguation for Chinese, dictionary plus a mini-BART for English, jpreprocess for Japanese), Taiwan readings (`text/taiwan.rs`), and BERT features for Chinese. All three networks are pure Rust.
+The text front end: language segmentation, number reading, g2p (pinyin with g2pW polyphone disambiguation for Chinese, CMUdict, then a mini-BART for words it does not have, for English, jpreprocess for Japanese), Taiwan readings (`text/taiwan.rs`), and BERT features for Chinese. All three networks are pure Rust.
 
 ### `src/audio.rs`, `src/audio/features.rs`
 
@@ -161,12 +162,12 @@ WAV I/O, a polyphase windowed-sinc resampler that reproduces `torchaudio.transfo
 
 ### `src/backend/` — MLX Backend (only compiled with `--features mlx`)
 
-`array.rs`, `ffi.rs`, `ops.rs`, `signal.rs`, `io.rs`, `stream.rs`, `error.rs`, as in qwen3_tts_rs.
+`array.rs`, `ffi.rs`, `ops.rs`, `signal.rs`, `io.rs`, `stream.rs`, `error.rs`, as in qwen3_tts_rs, and `kernel.rs`: custom Metal kernels (fused elementwise passes, GELU, the single-vector linear layer and single-query attention of the token loop).
 
 ### `examples/`
 
 - `test_weights.rs` — summarizes any checkpoint (safe on untrusted files).
-- `benchmark.rs` — load, voice preparation and per-stage synthesis time.
+- `benchmark.rs` — load, voice preparation and per-stage synthesis time; `--memory` adds the process footprint and its peak after each stage.
 - `quality.rs` — synthesize a manifest of (reference, text) cases in one process, for quality studies.
 - `phonemes.rs` — print the phonemes of text (`--language zh-TW` for Taiwan readings). Loads only the text models.
 
@@ -195,9 +196,27 @@ GPT_SOVITS_DEVICE=metal cargo test --release --no-default-features --features ml
 
 When a module diverges, compare stage by stage: the golden files hold intermediate tensors (`ssl_conv`, `ge`, `m_p`, `dit_v`, ...) for that purpose.
 
+## CI and releases
+
+All three workflows are manual (`workflow_dispatch`). Nothing runs automatically on push or pull request, so run the build and the tests locally before merging.
+
+- **`.github/workflows/ci.yml`** — builds the library, binaries and examples and runs the unit tests on Linux x86_64, Linux ARM64 (tch) and macOS ARM64 (MLX). No model downloads.
+- **`.github/workflows/integration.yml`** — downloads `v2ProPlus` and `v5turbo`, then runs `tts`, `voice_clone` and the API server on the same three platforms.
+- **`.github/workflows/release.yml`** — takes a release tag as input. Builds five targets (Linux x86_64, x86_64 CUDA, ARM64, ARM64 CUDA, macOS ARM64), uploads a zip of each (binaries, `voices/`, `reference_audio/`, and libtorch or the MLX Metal library) to the existing GitHub release of that tag, then publishes the crate to crates.io.
+
+To release a version: set `version` in `Cargo.toml`, merge, create the GitHub release with tag `v<version>`, then run the Release workflow with that tag.
+
+The crate job runs only after every build has passed, because a published version cannot be replaced. It fails if the tag (without its `v`) differs from the version in `Cargo.toml`, skips a version that is already on crates.io, and can be switched off with the `publish_crate` input. It runs `cargo publish --locked`, so the committed `Cargo.lock` must be current, and it needs the repository secret `CARGO_REGISTRY_TOKEN`: a crates.io token of an owner of the `gpt_sovits_rs` crate. The crate leaves out `mlx-c/` and the `.wav` files, so the crate from crates.io carries no voices, and its `mlx` feature builds only with `MLX_C_PREBUILT`.
+
 ## Text front end vs upstream
 
 The networks match upstream; the surrounding rules (`src/text/mod.rs`, kept from the pre-0.8 crate) do not everywhere. Tone sandhi is not applied after g2pW, g2pW runs on whole sentences without upstream's clause splitting and correction dictionary, and English text carries a space symbol between words. `scripts/compare_frontend.py` shows the differences. Changing these changes pronunciation, so treat it as a feature change and compare audio.
+
+## English words
+
+`src/text/cmudict.rs` reads an English word in the order of upstream's `qryword`: the user's `en_word_dict.json` (`GPT_SOVITS_DICT_PATH`), then CMUdict (`resource/cmudict.txt`, 125,893 words, first pronunciation only), then letter names for a word of up to three letters or an all-capital word the dictionary lacks, then the possessive and hyphen rules, and only then the mini-BART model. Without the dictionary the model reads "the" as `DH` and "of" as `AO1 F`; the reference Python model does the same, which is why upstream looks words up first.
+
+Left out, compared with upstream: the part-of-speech choice between the two readings of about 370 homographs ("use", "record"), the dictionary of names, and compound splitting. A word always gets one reading: CMUdict's first, except for the few words in `USUAL` of `scripts/make_cmudict.py`, where the first is the rarer one ("lead" the metal, "wind" a clock) and upstream has the same flaw. `resource/cmudict.txt` carries the CMUdict license notice; the README and the deployment README repeat it because the dictionary is compiled into the binaries.
 
 ## Taiwan readings
 
@@ -212,7 +231,7 @@ The table was derived by reading the single-reading headwords of Taiwan's MoE di
 ### Checkpoints
 
 - SoVITS checkpoints store weight norm unfused (`weight_g`/`weight_v`); `Weights::weight` fuses it. The v4/V5 vocoder file has it already removed.
-- Published checkpoints are FP16 on disk. They are widened to FP32 at load.
+- Published checkpoints are FP16 on disk and every model computes in FP32. libtorch widens the weights on the host at load. MLX keeps them in half precision on the device (`Weights::keep_half`, set for every model in `GptSovitsModel::from_files`) and widens each as an operation uses it: widening is exact, so the results are the same, and the weights take half the memory. Two things follow. `Embedding::forward` casts its rows to the model's type, because a network whose only input is token ids would otherwise run in half precision throughout. And the BERT and HuBERT encoders call `Tensor::eval` every four layers, so the widened copies are freed as they go.
 - Fine-tuned SoVITS files replace the leading `PK` with two version bytes (`05` v2Pro, `06` v2ProPlus, `04` v4, `07` v5dev, `08` v5turbo). Pretrained V5 dev and turbo have identical tensor names and are told apart by file name; otherwise pass `--version`.
 - `enc_q.*` (posterior encoder) and `linear_mel.*` are training-only and discarded explicitly.
 
@@ -235,8 +254,12 @@ The table was derived by reading the single-reading headwords of Taiwan's MoE di
 
 ### MLX
 
-- `GptSovitsModel::from_files` limits MLX's buffer cache to 256 MB and clears it after loading. Without the limit the cache grows with every new sentence length: 40 requests reached a 54 GB footprint. Keep it.
-- Conv weights are translated inside `Tensor::conv1d`/`conv2d`/`conv_transpose1d`; model code uses PyTorch layouts throughout.
+- `GptSovitsModel::from_files` limits MLX's buffer cache to 64 MB and clears it after loading. Without the limit the cache grows with every new sentence length: 40 requests reached a 54 GB footprint. Keep it. A larger limit was measured to add memory and no speed.
+- `stream::init_mlx` sets `MLX_MAX_OPS_PER_BUFFER=10` unless the variable is set: the GPU then starts on a token step while the rest of it is still being encoded (8% more tokens per second).
+- The token loop is limited by how fast the weights can be read, not by arithmetic. `Tensor::linear` sends a single vector to `kernel::matvec`, which reads the half-precision weights directly and sums in FP32, and `LayerCache::Rows` keeps keys and values in a preallocated table (`Tensor::set_rows`, `Tensor::attend_rows`) where concatenation copied the whole cache every step. Other linears carry their bias in the product (`mlx_addmm`).
+- The HiFi-GAN runs channels-last from end to end, upsamples with the sub-pixel form of the transposed convolution (a plain convolution and a reshape, 8 to 10 times faster than MLX's `conv_transpose1d`), pads channel counts that are not a multiple of 16 with zero channels (`conv_width`; MLX's fast convolution path needs it) and evaluates one residual block at a time, which keeps the intermediate arrays of only one block in memory (about 0.5 GB less at the peak for 0.02 s).
+- A custom kernel must not get an input of fewer than 8 elements (MLX passes those as constants, which changes the kernel's signature) and is compiled again when the types of its inputs change: hence `fusable` and one `matvec` kernel per type combination.
+- `Tensor::conv1d`/`conv2d`/`conv_transpose1d` take PyTorch layouts and translate inside. The `Conv1d` and `ConvTranspose1d` layers translate their weights once, at load, and call `conv1d_native`.
 - Every FFI call goes through `check()`.
 - Tests must call `Device::select("cpu")` (or use `tests/common::device()`) before creating tensors.
 - MLX on the CPU is very slow for the HiFi-GAN convolutions (minutes for a few seconds of audio). It exists for tests; use `metal` for real work.
