@@ -359,27 +359,24 @@ The binaries load `mlx.metallib` from their own directory; the build puts it nex
 
 ### Linux (libtorch backend)
 
-**1. Download libtorch** from [libtorch-releases](https://github.com/second-state/libtorch-releases/releases/tag/v2.7.1):
+**1. Download libtorch 2.16.0**, the version the `tch` crate is made for. PyTorch publishes it for x86_64:
 
 ```bash
 # Linux x86_64 (CPU)
-curl -LO https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-2.7.1.tar.gz
-tar xzf libtorch-cxx11-abi-x86_64-2.7.1.tar.gz
+curl -Lo libtorch.zip "https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-2.16.0%2Bcpu.zip"
+unzip -q libtorch.zip
 
-# Linux x86_64 (CUDA 12.6)
-curl -LO https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-cuda12.6-2.7.1.tar.gz
-tar xzf libtorch-cxx11-abi-x86_64-cuda12.6-2.7.1.tar.gz
-
-# Linux ARM64 (CPU)
-curl -LO https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-aarch64-2.7.1.tar.gz
-tar xzf libtorch-cxx11-abi-aarch64-2.7.1.tar.gz
+# Linux x86_64 (CUDA 13.2)
+curl -Lo libtorch.zip "https://download.pytorch.org/libtorch/cu132/libtorch-shared-with-deps-2.16.0%2Bcu132.zip"
+unzip -q libtorch.zip
 ```
+
+On Linux ARM64 use a pip-installed PyTorch (below).
 
 **2. Set environment and build:**
 
 ```bash
 export LIBTORCH=$(pwd)/libtorch
-export LIBTORCH_BYPASS_VERSION_CHECK=1
 export LD_LIBRARY_PATH="$LIBTORCH/lib:${LD_LIBRARY_PATH:-}"
 
 git clone https://github.com/second-state/gpt_sovits_rs.git
@@ -390,9 +387,8 @@ cargo build --release
 Alternatively, use a pip-installed PyTorch instead of downloading libtorch:
 
 ```bash
-pip install torch
+pip install torch==2.16.0
 export LIBTORCH_USE_PYTORCH=1
-export LIBTORCH_BYPASS_VERSION_CHECK=1
 export LD_LIBRARY_PATH=$(python3 -c "import torch; print(torch.__path__[0])")/lib:$LD_LIBRARY_PATH
 ```
 

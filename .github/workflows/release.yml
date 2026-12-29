@@ -26,26 +26,26 @@ jobs:
             name: Linux x86_64
             backend: tch
             asset-name: gpt-sovits-linux-x86_64
-            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-2.7.1.tar.gz
+            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.16.0/libtorch-cxx11-abi-x86_64-2.16.0.tar.gz
             libtorch-archive: libtorch.tar.gz
           - os: ubuntu-latest
             name: Linux x86_64 (CUDA)
             backend: tch
             asset-name: gpt-sovits-linux-x86_64-cuda
-            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-cuda12.6-2.7.1.tar.gz
+            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.16.0/libtorch-cxx11-abi-x86_64-cuda12.6-2.16.0.tar.gz
             libtorch-archive: libtorch.tar.gz
             needs-cuda: true
           - os: ubuntu-24.04-arm
             name: Linux ARM64
             backend: tch
             asset-name: gpt-sovits-linux-aarch64
-            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-aarch64-2.7.1.tar.gz
+            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.16.0/libtorch-cxx11-abi-aarch64-2.16.0.tar.gz
             libtorch-archive: libtorch.tar.gz
           - os: ubuntu-24.04-arm
             name: Linux ARM64 (CUDA/Jetson)
             backend: tch
             asset-name: gpt-sovits-linux-aarch64-cuda
-            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-aarch64-cuda12.6-2.7.1.tar.gz
+            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.16.0/libtorch-cxx11-abi-aarch64-cuda12.6-2.16.0.tar.gz
             libtorch-archive: libtorch.tar.gz
             needs-cuda: true
           - os: macos-latest
@@ -177,7 +177,7 @@ jobs:
 
     env:
       TAG: ${{ inputs.tag }}
-      LIBTORCH_URL: https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-2.7.1.tar.gz
+      LIBTORCH_URL: https://github.com/second-state/libtorch-releases/releases/download/v2.16.0/libtorch-cxx11-abi-x86_64-2.16.0.tar.gz
 
     steps:
       - uses: actions/checkout@v4
