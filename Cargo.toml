@@ -1,6 +1,6 @@
 [package]
 name = "gpt_sovits_rs"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Pure Rust inference for GPT-SoVITS text-to-speech on libtorch or Apple MLX"
 license = "MIT"

@@ -406,9 +406,9 @@ adds Japanese text support through `jpreprocess` and its bundled dictionary.
 
 ```toml
 [dependencies]
-gpt_sovits_rs = "0.8"
+gpt_sovits_rs = "0.9"
 # Or for the MLX backend:
-# gpt_sovits_rs = { version = "0.8", default-features = false, features = ["mlx"] }
+# gpt_sovits_rs = { version = "0.9", default-features = false, features = ["mlx"] }
 ```
 
 ```rust
