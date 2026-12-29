@@ -1,1 +1,18 @@
 /target
+**/*.rs.bk
+*.pdb
+
+# Test WAV files (but allow the default voices and the reference_audio samples)
+*.wav
+*.WAV
+!voices/*.wav
+!reference_audio/*.wav
+
+# Mac
+.DS_Store
+
+# models for local testing
+models/
+
+# Python virtual environment for the model download tools
+.venv/

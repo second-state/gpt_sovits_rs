@@ -1,4 +1,10 @@
-use std::{collections::HashMap, fmt::Debug, sync::Arc};
+use std::{collections::HashMap, fmt::Debug, path::Path, sync::Arc};
+
+use super::bert::{heads_from_config, BertEncoder};
+use crate::error::{GptSovitsError, Result};
+use crate::layers::{Embedding, Linear};
+use crate::tensor::{DType, Device, Tensor};
+use crate::weights::{load_checkpoint, Weights};
 
 static MONO_CHARS_DIST_STR: &str = include_str!("../../resource/g2pw/dict_mono_chars.json");
 static POLY_CHARS_DIST_STR: &str = include_str!("../../resource/g2pw/dict_poly_chars.json");
@@ -26,24 +32,25 @@ fn load_poly_chars() -> HashMap<char, PolyChar> {
 }
 
 lazy_static::lazy_static! {
-    static ref DICT_MONO_CHARS: HashMap<char, MonoChar> =load_mono_chars();
-    static ref DICT_POLY_CHARS: HashMap<char, PolyChar> = load_poly_chars();
+    pub(crate) static ref DICT_MONO_CHARS: HashMap<char, MonoChar> = load_mono_chars();
+    pub(crate) static ref DICT_POLY_CHARS: HashMap<char, PolyChar> = load_poly_chars();
     static ref POLY_LABLES: Vec<String> = serde_json::from_str(LABELS).unwrap();
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PolyChar {
     index: usize,
-    phones: Vec<(String, usize)>,
+    pub(crate) phones: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MonoChar {
-    phone: String,
+    pub(crate) phone: String,
 }
 
-// cargo test --package gpt_sovits_rs --lib -- text::g2pw::build_static_resource --exact --show-output
+// cargo test --package gpt_sovits_rs --lib -- text::g2pw::build_static_resource --exact --show-output --ignored
 #[test]
+#[ignore = "generator: rewrites resource/g2pw/dict_*.json from the upstream tables"]
 fn build_static_resource() {
     use std::collections::{BTreeMap, HashMap};
     let bopomofo_to_pinyin_dict =
@@ -306,11 +313,176 @@ impl Debug for G2PWOut {
     }
 }
 
+/// One polyphonic character to resolve.
 #[derive(Debug, Clone)]
+pub struct G2PWQuery {
+    /// Index of the character's token, counting `[CLS]` as 0.
+    pub position: usize,
+    /// The character's row in the model's character table.
+    pub char_id: usize,
+    /// Labels this character can take.
+    pub candidates: Vec<usize>,
+}
+
+/// The g2pW polyphone classifier: a BERT-base encoder whose hidden state at
+/// the queried character is classified over all pronunciations, restricted
+/// to the character's own candidates and weighted by a learned prior that
+/// depends on the character and its predicted part of speech.
+pub struct G2PWModel {
+    bert: BertEncoder,
+    pos_classifier: Linear,
+    /// `[labels]`
+    descriptor_bias: Tensor,
+    char_descriptor: Embedding,
+    second_order_descriptor: Embedding,
+    classifier: Linear,
+    pos_tags: usize,
+    device: Device,
+}
+
+impl G2PWModel {
+    /// Clamp applied to the probabilities, as in the reference model.
+    const EPS: f32 = 1e-6;
+
+    /// Load the model from a state dict with Hugging Face BERT names
+    /// (`bert.*`) plus the g2pW heads.
+    pub fn load(path: &Path, device: Device, dtype: DType) -> Result<Self> {
+        let checkpoint = load_checkpoint(path)?;
+        let shape = |name: &str| -> Result<Vec<i64>> {
+            checkpoint
+                .tensors
+                .get(name)
+                .map(|t| t.shape.clone())
+                .ok_or_else(|| {
+                    GptSovitsError::ModelLoad(format!(
+                        "{}: not a g2pW checkpoint (no {name})",
+                        path.display()
+                    ))
+                })
+        };
+        let width = shape("bert.embeddings.word_embeddings.weight")?[1];
+        let chars = shape("char_descriptor.weight")?[0];
+        let labels = shape("classifier.weight")?[0];
+        let second = shape("second_order_descriptor.weight")?[0];
+        if labels as usize != POLY_LABLES.len() || chars <= 0 || second % chars != 0 {
+            return Err(GptSovitsError::ModelLoad(format!(
+                "{}: g2pW model has {labels} labels and {chars} characters; the bundled tables have {} labels",
+                path.display(),
+                POLY_LABLES.len()
+            )));
+        }
+        let heads = heads_from_config(path, "num_attention_heads", width);
+        let mut w = Weights::new(
+            checkpoint.tensors,
+            device,
+            dtype,
+            path.display().to_string(),
+        );
+        let model = Self {
+            bert: BertEncoder::load(&mut w, "bert.", heads, 0)?,
+            pos_classifier: Linear::load(&mut w, "pos_classifier")?,
+            descriptor_bias: w.tensor("descriptor_bias.weight")?.select(0, 0),
+            char_descriptor: Embedding::load(&mut w, "char_descriptor")?,
+            second_order_descriptor: Embedding::load(&mut w, "second_order_descriptor")?,
+            classifier: Linear::load(&mut w, "classifier")?,
+            pos_tags: (second / chars) as usize,
+            device,
+        };
+        w.discard("bert.pooler.");
+        w.finish()?;
+        Ok(model)
+    }
+
+    /// Longest token sequence, special tokens included.
+    pub fn max_len(&self) -> usize {
+        self.bert.max_len()
+    }
+
+    /// Pronunciation probabilities for each query, `[queries][labels]`.
+    ///
+    /// `ids` is the whole sentence with `[CLS]` and `[SEP]`. The encoder runs
+    /// once however many characters are queried.
+    pub fn probabilities(&self, ids: &[i64], queries: &[G2PWQuery]) -> Result<Vec<Vec<f32>>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let labels = POLY_LABLES.len();
+        let chars = self.char_descriptor.weight().size()[0] as usize;
+        for q in queries {
+            if q.position >= ids.len()
+                || q.char_id >= chars
+                || q.candidates.iter().any(|&c| c >= labels)
+            {
+                return Err(GptSovitsError::InvalidInput(format!(
+                    "g2pW query out of range: {q:?}"
+                )));
+            }
+        }
+        let n = queries.len() as i64;
+        let index = |values: Vec<i64>| Tensor::from_i64(&values, &[n]).to_device(self.device);
+
+        let hidden = self.bert.forward(ids)?.squeeze_dim(0);
+        let selected = hidden.index_select(
+            0,
+            &index(queries.iter().map(|q| q.position as i64).collect()),
+        );
+        // The part of speech the model predicts picks the second-order prior.
+        let pos_tags = self
+            .pos_classifier
+            .forward(&selected)
+            .argmax(-1, false)
+            .to_vec_i64();
+        let char_ids = index(queries.iter().map(|q| q.char_id as i64).collect());
+        let char_pos_ids = index(
+            queries
+                .iter()
+                .zip(&pos_tags)
+                .map(|(q, &pos)| (q.char_id * self.pos_tags) as i64 + pos)
+                .collect(),
+        );
+        let prior = (self.char_descriptor.forward(&char_ids)
+            + self.second_order_descriptor.forward(&char_pos_ids)
+            + &self.descriptor_bias)
+            .sigmoid()
+            .to_vec_f32();
+        let logits = self.classifier.forward(&selected).to_vec_f32();
+
+        Ok(queries
+            .iter()
+            .enumerate()
+            .map(|(row, q)| {
+                let logits = &logits[row * labels..(row + 1) * labels];
+                let prior = &prior[row * labels..(row + 1) * labels];
+                // Softmax weighted by mask * prior, relative to the largest logit.
+                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut probs = vec![0f32; labels];
+                let mut norm = 0f32;
+                for &c in &q.candidates {
+                    probs[c] = (logits[c] - max).exp() * prior[c];
+                    norm += probs[c];
+                }
+                for p in &mut probs {
+                    *p = (*p / norm).clamp(Self::EPS, 1.0 - Self::EPS);
+                }
+                probs
+            })
+            .collect())
+    }
+}
+
+/// Pinyin for Chinese text: a dictionary for characters with one reading and
+/// the g2pW model, when loaded, for the polyphonic ones.
 pub struct G2PWConverter {
-    model: Option<Arc<tch::CModule>>,
+    model: Option<G2PWModel>,
     tokenizers: Option<Arc<tokenizers::Tokenizer>>,
-    device: tch::Device,
+}
+
+impl Debug for G2PWConverter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("G2PWConverter")
+            .field("model", &self.model.is_some())
+            .finish()
+    }
 }
 
 pub fn str_is_chinese(s: &str) -> bool {
@@ -323,50 +495,67 @@ pub fn str_is_chinese(s: &str) -> bool {
     r
 }
 
+/// The label index of the most probable pronunciation.
+fn best_label(probs: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, &p) in probs.iter().enumerate() {
+        if p > probs[best] {
+            best = i;
+        }
+    }
+    best
+}
+
 impl G2PWConverter {
+    /// A converter without the model: polyphonic characters take their most
+    /// common reading.
     pub fn empty() -> Self {
         Self {
             model: None,
             tokenizers: None,
-            device: tch::Device::Cpu,
         }
     }
 
-    pub fn new(model_path: &str, tokenizer: Arc<tokenizers::Tokenizer>) -> anyhow::Result<Self> {
-        let device = tch::Device::Cpu;
-        Self::new_with_device(model_path, tokenizer, device)
+    /// Load the g2pW weights at `model_path` onto the CPU in fp32.
+    pub fn new(model_path: &str, tokenizer: Arc<tokenizers::Tokenizer>) -> Result<Self> {
+        let device = Device::select("cpu").map_err(|e| GptSovitsError::Config(e.to_string()))?;
+        Self::new_with_device(model_path, tokenizer, device, DType::Float32)
     }
 
+    /// Load the g2pW weights at `model_path`.
     pub fn new_with_device(
         model_path: &str,
         tokenizer: Arc<tokenizers::Tokenizer>,
-        mut device: tch::Device,
-    ) -> anyhow::Result<Self> {
-        if device == tch::Device::Mps {
-            device = tch::Device::Cpu;
-        }
-
-        let mut model = tch::CModule::load_on_device(model_path, device)?;
-
-        model.set_eval();
+        device: Device,
+        dtype: DType,
+    ) -> Result<Self> {
+        let model = G2PWModel::load(Path::new(model_path), device, dtype)?;
         Ok(Self {
-            model: Some(Arc::new(model)),
+            model: Some(model),
             tokenizers: Some(tokenizer),
-            device,
         })
     }
 
-    pub fn get_pinyin<'s>(&self, text: &'s str) -> anyhow::Result<Vec<G2PWOut>> {
-        if self.model.is_some() && self.tokenizers.is_some() {
-            self.ml_get_pinyin(text)
-        } else {
-            Ok(self.simple_get_pinyin(text))
+    /// Whether the polyphone model is loaded.
+    pub fn has_model(&self) -> bool {
+        self.model.is_some()
+    }
+
+    /// The loaded model, for tests that compare it with the reference.
+    pub fn model(&self) -> Option<&G2PWModel> {
+        self.model.as_ref()
+    }
+
+    pub fn get_pinyin(&self, text: &str) -> Result<Vec<G2PWOut>> {
+        match (&self.model, &self.tokenizers) {
+            (Some(model), Some(tokenizer)) => self.ml_get_pinyin(model, tokenizer, text),
+            _ => Ok(self.simple_get_pinyin(text)),
         }
     }
 
     pub fn simple_get_pinyin(&self, text: &str) -> Vec<G2PWOut> {
         let mut pre_data = vec![];
-        for (_, c) in text.chars().enumerate() {
+        for c in text.chars() {
             if let Some(mono) = DICT_MONO_CHARS.get(&c) {
                 pre_data.push(G2PWOut::Pinyin(&mono.phone));
             } else if let Some(poly) = DICT_POLY_CHARS.get(&c) {
@@ -378,78 +567,112 @@ impl G2PWConverter {
         pre_data
     }
 
-    fn ml_get_pinyin<'s>(&self, text: &'s str) -> anyhow::Result<Vec<G2PWOut>> {
-        let c = self
-            .tokenizers
-            .as_ref()
-            .unwrap()
+    /// Token ids of `text` with `[CLS]` and `[SEP]`, and the polyphonic
+    /// characters in it as model queries. `None` when the tokenizer does not
+    /// give one token per character, which the queries' positions rely on.
+    pub fn prepare(
+        tokenizer: &tokenizers::Tokenizer,
+        text: &str,
+    ) -> Result<Option<(Vec<i64>, Vec<G2PWQuery>)>> {
+        let encoding = tokenizer
             .encode(text, true)
-            .map_err(|e| anyhow::anyhow!("encode error: {}", e))?;
-        let input_ids = c.get_ids().iter().map(|x| *x as i64).collect::<Vec<i64>>();
-        let token_type_ids = vec![0i64; input_ids.len()];
-        let attention_mask = vec![1i64; input_ids.len()];
+            .map_err(|e| GptSovitsError::Tokenization(format!("g2pW tokenizer: {e}")))?;
+        let ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
+        if ids.len() != text.chars().count() + 2 {
+            return Ok(None);
+        }
+        let queries = text
+            .chars()
+            .enumerate()
+            .filter(|(_, c)| !DICT_MONO_CHARS.contains_key(c))
+            .filter_map(|(i, c)| {
+                DICT_POLY_CHARS.get(&c).map(|poly| G2PWQuery {
+                    // Tokens are offset by one for '[CLS]'.
+                    position: i + 1,
+                    char_id: poly.index,
+                    candidates: poly.phones.iter().map(|(_, label)| *label).collect(),
+                })
+            })
+            .collect();
+        Ok(Some((ids, queries)))
+    }
 
-        let mut phoneme_masks = vec![];
-        let mut pre_data = vec![];
-        let mut query_id = vec![];
-        let mut chars_id = vec![];
-
-        for (i, c) in text.chars().enumerate() {
-            if let Some(mono) = DICT_MONO_CHARS.get(&c) {
-                pre_data.push(G2PWOut::Pinyin(&mono.phone));
-            } else if let Some(poly) = DICT_POLY_CHARS.get(&c) {
-                pre_data.push(G2PWOut::Pinyin(""));
-                // 这个位置是 tokens 的位置，它的前后添加了 '[CLS]' 和 '[SEP]' 两个特殊字符
-                query_id.push(i + 1);
-                chars_id.push(poly.index);
-                let mut phoneme_mask = vec![0f32; POLY_LABLES.len()];
-                for (_, i) in &poly.phones {
-                    phoneme_mask[*i] = 1.0;
-                }
-                phoneme_masks.push(phoneme_mask);
-            } else {
-                pre_data.push(G2PWOut::RawChar(c));
+    fn ml_get_pinyin(
+        &self,
+        model: &G2PWModel,
+        tokenizer: &tokenizers::Tokenizer,
+        text: &str,
+    ) -> Result<Vec<G2PWOut>> {
+        let mut pre_data = self.simple_get_pinyin(text);
+        let Some((ids, queries)) = Self::prepare(tokenizer, text)? else {
+            tracing::warn!("g2pW tokens do not line up with the characters of {text:?}; using dictionary readings");
+            return Ok(pre_data);
+        };
+        if queries.is_empty() {
+            return Ok(pre_data);
+        }
+        if ids.len() > model.max_len() {
+            // Split on character boundaries; context across the cut is lost.
+            let chars: Vec<char> = text.chars().collect();
+            let mut out = Vec::with_capacity(chars.len());
+            for chunk in chars.chunks(model.max_len() - 2) {
+                let part: String = chunk.iter().collect();
+                out.extend(self.ml_get_pinyin(model, tokenizer, &part)?);
             }
+            return Ok(out);
         }
-
-        let input_ids = tch::Tensor::from_slice(&input_ids)
-            .unsqueeze(0)
-            .to_device(self.device);
-        let token_type_ids = tch::Tensor::from_slice(&token_type_ids)
-            .unsqueeze(0)
-            .to_device(self.device);
-        let attention_mask = tch::Tensor::from_slice(&attention_mask)
-            .unsqueeze(0)
-            .to_device(self.device);
-
-        for ((position_id, phoneme_mask), char_id) in query_id
-            .iter()
-            .zip(phoneme_masks.iter())
-            .zip(chars_id.iter())
-        {
-            let phoneme_mask = tch::Tensor::from_slice(phoneme_mask)
-                .unsqueeze(0)
-                .to_device(self.device);
-            let position_id_t =
-                tch::Tensor::from_slice(&[*position_id as i64]).to_device(self.device);
-            let char_id = tch::Tensor::from_slice(&[*char_id as i64]).to_device(self.device);
-
-            let probs = tch::no_grad(|| {
-                self.model.as_ref().unwrap().forward_ts(&[
-                    &input_ids,
-                    &token_type_ids,
-                    &attention_mask,
-                    &phoneme_mask,
-                    &char_id,
-                    &position_id_t,
-                ])
-            })?;
-
-            let i = probs.argmax(-1, false).int64_value(&[]);
-
-            pre_data[*position_id - 1] = G2PWOut::Pinyin(&POLY_LABLES[i as usize]);
+        let probs = model.probabilities(&ids, &queries)?;
+        for (query, probs) in queries.iter().zip(&probs) {
+            pre_data[query.position - 1] = G2PWOut::Pinyin(&POLY_LABLES[best_label(probs)]);
         }
-
         Ok(pre_data)
+    }
+}
+
+/// The pinyin label at `index` of the model's output.
+pub fn label(index: usize) -> Option<&'static str> {
+    POLY_LABLES.get(index).map(|s| s.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dictionary_readings_cover_mono_and_polyphonic_characters() {
+        let converter = G2PWConverter::empty();
+        assert!(!converter.has_model());
+        let out = converter.get_pinyin("我们,x").unwrap();
+        assert_eq!(format!("{out:?}"), r#"["wo3", "men5", ",", "x"]"#);
+        assert!(str_is_chinese("银行"));
+        assert!(!str_is_chinese("bank"));
+    }
+
+    #[test]
+    fn queries_point_at_polyphonic_characters_after_the_cls_token() {
+        let tokenizer: tokenizers::Tokenizer = G2PW_TOKENIZER.parse().unwrap();
+        let (ids, queries) = G2PWConverter::prepare(&tokenizer, "银行行长")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ids.len(), 6);
+        assert_eq!((ids[0], ids[5]), (101, 102));
+        // 行 (twice) and 长 are polyphonic, 银 is not.
+        let positions: Vec<usize> = queries.iter().map(|q| q.position).collect();
+        assert_eq!(positions, [2, 3, 4]);
+        assert_eq!(queries[0].char_id, queries[1].char_id);
+        let readings: Vec<&str> = queries[0]
+            .candidates
+            .iter()
+            .map(|&c| label(c).unwrap())
+            .collect();
+        assert!(
+            readings.contains(&"hang2") && readings.contains(&"xing2"),
+            "{readings:?}"
+        );
+    }
+
+    #[test]
+    fn best_label_takes_the_first_maximum() {
+        assert_eq!(best_label(&[0.1, 0.7, 0.7, 0.2]), 1);
     }
 }

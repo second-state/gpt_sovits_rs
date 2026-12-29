@@ -1,15 +1,23 @@
+//! Text to phonemes: word segmentation, language detection per word, number
+//! reading, pinyin (dictionary + g2pW), English g2p (dictionary + mini-BART)
+//! and, optionally, Japanese through jpreprocess.
+
 use std::{
     borrow::Cow,
     collections::{HashMap, LinkedList},
     fmt::Debug,
+    path::PathBuf,
     str::FromStr,
     sync::Arc,
 };
 
 use pest::Parser;
-use tch::{Kind, Tensor};
-use tokenizers::Tokenizer;
 
+use crate::error::{GptSovitsError, Result};
+use crate::tensor::{DType, Device, Tensor};
+use crate::tokenizer::{Language, Readings, TextFeatures};
+
+pub mod bert;
 pub mod g2p_en;
 #[cfg(feature = "enable_jp")]
 pub mod g2p_jp;
@@ -17,9 +25,16 @@ pub mod g2pw;
 
 pub mod dict;
 pub mod num;
+pub mod taiwan;
 
+/// Width of the BERT feature that accompanies every phoneme.
+pub const BERT_DIM: i64 = 1024;
+
+/// Where the text models are and which optional parts to enable.
 pub struct G2PConfig {
+    /// g2pW weights and `chinese-roberta-wwm-ext-large` weights.
     pub cn_setting: Option<(String, String)>,
+    /// `cisco-ai/mini-bart-g2p` weights (`model.safetensors`).
     pub g2p_en_path: String,
     pub enable_jp: bool,
 }
@@ -33,6 +48,9 @@ impl G2PConfig {
         }
     }
 
+    /// Use the g2pW polyphone model and the Chinese BERT. An empty
+    /// `g2pw_path` keeps dictionary pinyin; an empty `cn_bert_path` leaves
+    /// the BERT features at zero.
     pub fn with_chinese(mut self, g2pw_path: String, cn_bert_path: String) -> Self {
         self.cn_setting = Some((g2pw_path, cn_bert_path));
         self
@@ -43,32 +61,48 @@ impl G2PConfig {
         Self { enable_jp, ..self }
     }
 
-    pub fn build(&self, device: tch::Device) -> anyhow::Result<G2p> {
+    /// Load the models onto `device` as `dtype`.
+    pub fn build(&self, device: Device, dtype: DType) -> Result<G2p> {
         let (cn_bert, g2pw) = match &self.cn_setting {
             Some((g2pw_path, cn_bert_path)) => {
                 let tokenizer = tokenizers::Tokenizer::from_str(g2pw::G2PW_TOKENIZER)
-                    .map_err(|e| anyhow::anyhow!("load tokenizer error: {}", e))?;
+                    .map_err(|e| GptSovitsError::ModelLoad(format!("load tokenizer error: {e}")))?;
                 let tokenizer = Arc::new(tokenizer);
 
-                let mut bert = tch::CModule::load_on_device(&cn_bert_path, device)?;
-                bert.set_eval();
-
-                let cn_bert_model = CNBertModel::new(Arc::new(bert), tokenizer.clone());
-                let g2pw =
-                    g2pw::G2PWConverter::new_with_device(g2pw_path, tokenizer.clone(), device)?;
+                let cn_bert_model = if cn_bert_path.is_empty() {
+                    None
+                } else {
+                    Some(bert::BertFeatures::load(
+                        &PathBuf::from(cn_bert_path),
+                        tokenizer.clone(),
+                        device,
+                        dtype,
+                    )?)
+                };
+                let g2pw = if g2pw_path.is_empty() {
+                    g2pw::G2PWConverter::empty()
+                } else {
+                    g2pw::G2PWConverter::new_with_device(
+                        g2pw_path,
+                        tokenizer.clone(),
+                        device,
+                        dtype,
+                    )?
+                };
 
                 (cn_bert_model, g2pw)
             }
-            _ => (CNBertModel::default(), g2pw::G2PWConverter::empty()),
+            _ => (None, g2pw::G2PWConverter::empty()),
         };
 
         Ok(G2p {
             zh_bert: cn_bert,
             g2pw,
-            g2p_en: g2p_en::G2PEnConverter::new(&self.g2p_en_path),
+            g2p_en: g2p_en::G2PEnConverter::new_with_device(&self.g2p_en_path, device, dtype)?,
             #[cfg(feature = "enable_jp")]
             g2p_jp: g2p_jp::G2PJpConverter::new(),
             device,
+            dtype,
             symbols: crate::symbols::SYMBOLS.clone(),
             jieba: jieba_rs::Jieba::new(),
             enable_jp: self.enable_jp,
@@ -77,12 +111,13 @@ impl G2PConfig {
 }
 
 pub struct G2p {
-    zh_bert: CNBertModel,
+    zh_bert: Option<bert::BertFeatures>,
     g2pw: g2pw::G2PWConverter,
     g2p_en: g2p_en::G2PEnConverter,
     #[cfg(feature = "enable_jp")]
     g2p_jp: g2p_jp::G2PJpConverter,
-    pub device: tch::Device,
+    pub device: Device,
+    pub dtype: DType,
     symbols: HashMap<String, i64>,
 
     jieba: jieba_rs::Jieba,
@@ -91,12 +126,14 @@ pub struct G2p {
 }
 
 impl G2p {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        zh_bert: CNBertModel,
+        zh_bert: Option<bert::BertFeatures>,
         g2pw: g2pw::G2PWConverter,
         g2p_en: g2p_en::G2PEnConverter,
         #[cfg(feature = "enable_jp")] g2p_jp: g2p_jp::G2PJpConverter,
-        device: tch::Device,
+        device: Device,
+        dtype: DType,
         symbols: HashMap<String, i64>,
         jieba: jieba_rs::Jieba,
         enable_jp: bool,
@@ -108,10 +145,42 @@ impl G2p {
             #[cfg(feature = "enable_jp")]
             g2p_jp,
             device,
+            dtype,
             symbols,
             jieba,
             enable_jp,
         }
+    }
+
+    /// The Chinese BERT, when loaded.
+    pub fn bert(&self) -> Option<&bert::BertFeatures> {
+        self.zh_bert.as_ref()
+    }
+
+    /// The pinyin converter.
+    pub fn g2pw(&self) -> &g2pw::G2PWConverter {
+        &self.g2pw
+    }
+
+    /// The English grapheme-to-phoneme converter.
+    pub fn g2p_en(&self) -> &g2p_en::G2PEnConverter {
+        &self.g2p_en
+    }
+
+    /// Whether Japanese kana are recognized (needs the `enable_jp` feature).
+    pub fn japanese_enabled(&self) -> bool {
+        self.enable_jp
+    }
+
+    /// Turn recognition of Japanese kana on or off. Without the `enable_jp`
+    /// feature this has no effect.
+    pub fn set_japanese(&mut self, enable: bool) {
+        self.enable_jp = enable && cfg!(feature = "enable_jp");
+    }
+
+    /// All-zero BERT features for `phones` phonemes, `[phones, 1024]`.
+    fn zero_bert(&self, phones: usize) -> Tensor {
+        Tensor::zeros(&[phones as i64, BERT_DIM], self.dtype, self.device)
     }
 }
 
@@ -121,7 +190,7 @@ fn get_phone_symbol(symbols: &HashMap<String, i64>, ph: &str) -> i64 {
     symbols.get(ph).map(|id| *id).unwrap_or(3)
 }
 
-fn split_zh_ph(ph: &str) -> (&str, &str) {
+pub(crate) fn split_zh_ph(ph: &str) -> (&str, &str) {
     match ph {
         "a" => ("AA", "a5"),
         "a1" => ("AA", "a1"),
@@ -484,7 +553,7 @@ pub fn split_text(text: &str, max_chunk_size: usize) -> Vec<&str> {
         } else {
             s.chars().count()
         };
-        log::trace!(
+        tracing::trace!(
             "s: {:?}, count: {} total_count: {} splite_index: {}",
             s,
             count,
@@ -550,192 +619,153 @@ fn test_split_text() {
     assert_eq!(r[3], "一千是1,000");
 }
 
-/// return: (phone_seq, bert_seq)
-pub fn get_phone_and_bert(g2p: &G2p, text: &str) -> anyhow::Result<(Tensor, Tensor)> {
-    let mut phone_seq = Vec::new();
-    let mut bert_seq = Vec::new();
+/// One run of text in a single language, as phoneme ids and BERT features.
+struct Piece {
+    phones: Vec<i64>,
+    /// `[phones, 1024]`
+    bert: Tensor,
+    text: String,
+}
+
+/// Phonemes and BERT features of `text`, with the language of each word
+/// detected automatically.
+pub fn get_phone_and_bert(g2p: &G2p, text: &str) -> Result<TextFeatures> {
+    get_phone_and_bert_with(g2p, text, Language::Auto)
+}
+
+/// Phonemes and BERT features of `text`.
+///
+/// `lang` is a hint: words are still assigned to Chinese or English one by
+/// one, but numbers and symbols are read in the hinted language instead of
+/// the one the surrounding words suggest. [`Language::Japanese`] sends the
+/// whole text through the Japanese front end.
+pub fn get_phone_and_bert_with(g2p: &G2p, text: &str, lang: Language) -> Result<TextFeatures> {
+    get_phone_and_bert_as(g2p, text, lang, Readings::default())
+}
+
+/// As [`get_phone_and_bert_with`], with Chinese words read by the standard
+/// of `readings` (see [`taiwan`]).
+pub fn get_phone_and_bert_as(
+    g2p: &G2p,
+    text: &str,
+    lang: Language,
+    readings: Readings,
+) -> Result<TextFeatures> {
+    let mut pieces: Vec<Piece> = Vec::new();
 
     let mut phone_builder = PhoneBuilder::new(g2p.enable_jp);
-    phone_builder.push_text(&g2p.jieba, text);
-    if !text.ends_with(['。', '.', '?', '？', '!', '！']) {
-        phone_builder.push_punctuation(".");
+    match lang {
+        Language::Japanese => {
+            #[cfg(feature = "enable_jp")]
+            phone_builder.push_jp_word(text);
+            #[cfg(not(feature = "enable_jp"))]
+            return Err(GptSovitsError::Unsupported(
+                "Japanese text needs a build with the `enable_jp` feature".into(),
+            ));
+        }
+        _ => {
+            phone_builder.push_text(&g2p.jieba, text);
+            let forced = match lang {
+                Language::Chinese => Some(Lang::Zh),
+                Language::English => Some(Lang::En),
+                _ => None,
+            };
+            if let Some(forced) = forced {
+                for s in phone_builder.sentence.iter_mut() {
+                    if let Sentence::Num(s) = s {
+                        s.lang = forced;
+                    }
+                }
+            }
+            if !text.ends_with(['。', '.', '?', '？', '!', '！']) {
+                phone_builder.push_punctuation(".");
+            }
+        }
     }
 
-    fn helper<I: IntoIterator<Item = Sentence>>(
-        i: I,
-        g2p: &G2p,
-        phone_seq: &mut Vec<Tensor>,
-        bert_seq: &mut Vec<Tensor>,
-    ) -> anyhow::Result<()> {
-        for s in i {
-            match s {
-                Sentence::Zh(mut zh) => {
-                    log::trace!("zh text: {:?}", zh.zh_text);
-                    log::trace!("zh phones: {:?}", zh.phones);
-                    if zh.zh_text.trim().is_empty() {
-                        log::trace!("get a empty zh text, skip");
-                        continue;
-                    }
-
-                    zh.generate_pinyin(g2p);
-                    match zh.build_phone_and_bert(g2p) {
-                        Ok((t, bert)) => {
-                            phone_seq.push(t);
-                            bert_seq.push(bert);
-                        }
-                        Err(e) => {
-                            if cfg!(debug_assertions) {
-                                return Err(e);
-                            } else {
-                                log::warn!("get a error, skip: {}", zh.zh_text);
-                                log::warn!("zh build_phone_and_bert error: {}", e);
-                            }
-                        }
-                    };
+    /// Keep a piece, or decide what a failed one means: an error in debug
+    /// builds, a logged skip in release builds.
+    fn keep(pieces: &mut Vec<Piece>, piece: Result<Piece>, what: &dyn Debug) -> Result<()> {
+        match piece {
+            Ok(piece) => pieces.push(piece),
+            Err(e) => {
+                if cfg!(debug_assertions) {
+                    return Err(e);
                 }
-                Sentence::En(mut en) => {
-                    log::trace!("en text: {:?}", en.en_text);
-                    log::trace!("en phones: {:?}", en.phones);
-                    en.generate_phones(g2p);
-                    match en.build_phone_and_bert(g2p) {
-                        Ok((t, bert)) => {
-                            phone_seq.push(t);
-                            bert_seq.push(bert);
-                        }
-                        Err(e) => {
-                            if cfg!(debug_assertions) {
-                                return Err(e);
-                            } else {
-                                log::warn!("get a error, skip: {:?}", en.en_text);
-                                log::warn!("zh build_phone_and_bert error: {}", e);
-                            }
-                        }
-                    };
-                }
-                #[cfg(feature = "enable_jp")]
-                Sentence::Jp(jp) => {
-                    log::trace!("jp text: {:?}", jp.text);
-                    match jp.build_phone_and_bert(g2p) {
-                        Ok((t, bert)) => {
-                            phone_seq.push(t);
-                            bert_seq.push(bert);
-                        }
-                        Err(e) => {
-                            if cfg!(debug_assertions) {
-                                return Err(e);
-                            } else {
-                                log::warn!("get a error, skip: {:?}", jp.text);
-                                log::warn!("jp build_phone_and_bert error: {}", e);
-                            }
-                        }
-                    }
-                }
-                Sentence::Num(num) => helper(num.to_phone_sentence()?, g2p, phone_seq, bert_seq)?,
+                tracing::warn!("get a error, skip: {:?}", what);
+                tracing::warn!("build_phone_and_bert error: {}", e);
             }
         }
         Ok(())
     }
 
-    helper(phone_builder.sentence, g2p, &mut phone_seq, &mut bert_seq)?;
+    fn helper<I: IntoIterator<Item = Sentence>>(
+        i: I,
+        g2p: &G2p,
+        readings: Readings,
+        pieces: &mut Vec<Piece>,
+    ) -> Result<()> {
+        for s in i {
+            match s {
+                Sentence::Zh(mut zh) => {
+                    tracing::trace!("zh text: {:?}", zh.zh_text);
+                    tracing::trace!("zh phones: {:?}", zh.phones);
+                    if zh.zh_text.trim().is_empty() {
+                        tracing::trace!("get a empty zh text, skip");
+                        continue;
+                    }
 
-    if phone_seq.is_empty() {
-        return Err(anyhow::anyhow!("{text} get phone_seq is empty"));
-    }
-    if bert_seq.is_empty() {
-        return Err(anyhow::anyhow!("{text} get bert_seq is empty"));
-    }
-
-    let phone_seq = Tensor::cat(&phone_seq, 1).to(g2p.device);
-    let bert_seq = Tensor::cat(&bert_seq, 0).to(g2p.device);
-
-    log::debug!(
-        "phone_seq: {:?}",
-        Vec::<i64>::try_from(phone_seq.shallow_clone().reshape(vec![-1])).unwrap()
-    );
-    log::debug!("bert_seq: {:?}", bert_seq);
-
-    Ok((phone_seq, bert_seq))
-}
-
-#[derive(Debug, Clone)]
-pub enum CNBertModel {
-    None,
-    TchBert(Arc<tch::CModule>, Arc<Tokenizer>),
-}
-
-impl Default for CNBertModel {
-    fn default() -> Self {
-        Self::None
-    }
-}
-
-impl CNBertModel {
-    pub fn new(bert: Arc<tch::CModule>, tokenizer: Arc<Tokenizer>) -> Self {
-        Self::TchBert(bert, tokenizer)
-    }
-
-    pub fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
-        match self {
-            CNBertModel::None => None,
-            CNBertModel::TchBert(_, tokenizer) => Some(tokenizer.clone()),
+                    zh.generate_pinyin(g2p, readings);
+                    keep(pieces, zh.build_phone_and_bert(g2p), &zh.zh_text)?;
+                }
+                Sentence::En(mut en) => {
+                    tracing::trace!("en text: {:?}", en.en_text);
+                    tracing::trace!("en phones: {:?}", en.phones);
+                    en.generate_phones(g2p);
+                    keep(pieces, en.build_phone_and_bert(g2p), &en.en_text)?;
+                }
+                #[cfg(feature = "enable_jp")]
+                Sentence::Jp(jp) => {
+                    tracing::trace!("jp text: {:?}", jp.text);
+                    keep(pieces, jp.build_phone_and_bert(g2p), &jp.text)?;
+                }
+                Sentence::Num(num) => helper(num.to_phone_sentence()?, g2p, readings, pieces)?,
+            }
         }
+        Ok(())
     }
 
-    fn encode_text(
-        tokenizer: &Tokenizer,
-        text: &str,
-        device: tch::Device,
-    ) -> (Tensor, Tensor, Tensor) {
-        let encoding = tokenizer.encode(text, true).unwrap();
-        let ids = encoding
-            .get_ids()
-            .into_iter()
-            .map(|x| (*x) as i32)
-            .collect::<Vec<i32>>();
-        let text_ids = Tensor::from_slice(&ids);
-        let text_ids = text_ids.unsqueeze(0).to_device(device);
+    helper(phone_builder.sentence, g2p, readings, &mut pieces)?;
+    pieces.retain(|p| !p.phones.is_empty());
 
-        let mask = encoding
-            .get_attention_mask()
-            .into_iter()
-            .map(|x| (*x) as i32)
-            .collect::<Vec<i32>>();
-        let text_mask = Tensor::from_slice(&mask);
-        let text_mask = text_mask.unsqueeze(0).to_device(device);
-
-        let token_type_ids = encoding
-            .get_type_ids()
-            .into_iter()
-            .map(|x| (*x) as i32)
-            .collect::<Vec<i32>>();
-        let text_token_type_ids = Tensor::from_slice(&token_type_ids);
-        let text_token_type_ids = text_token_type_ids.unsqueeze(0).to_device(device);
-        (text_ids, text_mask, text_token_type_ids)
+    if pieces.is_empty() {
+        return Err(GptSovitsError::Tokenization(format!(
+            "{text:?} has nothing to pronounce"
+        )));
     }
 
-    pub fn get_text_bert(
-        &self,
-        text: &str,
-        word2ph: &[i32],
-        device: tch::Device,
-    ) -> anyhow::Result<Tensor> {
-        let bert = match self {
-            CNBertModel::None => {
-                let len: i32 = word2ph.iter().sum();
-                Tensor::zeros(&[len as i64, 1024], (Kind::Float, device))
-            }
-            CNBertModel::TchBert(bert, tokenizer) => {
-                let (text_ids, text_mask, text_token_type_ids) =
-                    Self::encode_text(tokenizer, text, device);
-                let text_word2ph = Tensor::from_slice(word2ph).to_device(device);
+    let phones: Vec<i64> = pieces
+        .iter()
+        .flat_map(|p| p.phones.iter().copied())
+        .collect();
+    let norm_text: String = pieces.iter().map(|p| p.text.as_str()).collect();
+    let bert: Vec<Tensor> = pieces.into_iter().map(|p| p.bert).collect();
+    let bert = if bert.len() == 1 {
+        bert.into_iter().next().expect("one piece")
+    } else {
+        Tensor::cat(&bert, 0)
+    };
+    // The models take the features as [1024, phones].
+    let bert = bert.transpose(0, 1);
 
-                bert.forward_ts(&[&text_ids, &text_mask, &text_token_type_ids, &text_word2ph])?
-                    .to_device(device)
-            }
-        };
+    tracing::debug!("phone_seq: {:?}", phones);
+    tracing::debug!("bert_seq: {:?}", bert.size());
 
-        Ok(bert)
-    }
+    Ok(TextFeatures {
+        phones,
+        bert,
+        norm_text,
+    })
 }
 
 #[derive(Debug)]
@@ -744,24 +774,26 @@ struct ZhSentence {
     phones: Vec<g2pw::G2PWOut>,
     word2ph: Vec<i32>,
     zh_text: String,
+    /// Characters of each segmented word, in order.
+    words: Vec<usize>,
 }
 
 impl ZhSentence {
-    fn generate_pinyin(&mut self, g2p: &G2p) {
+    fn generate_pinyin(&mut self, g2p: &G2p, readings: Readings) {
         let pinyin = match g2p.g2pw.get_pinyin(&self.zh_text) {
             Ok(pinyin) => pinyin,
             Err(e) => {
-                log::warn!("get pinyin error: {}. try simple plan", e);
+                tracing::warn!("get pinyin error: {}. try simple plan", e);
                 g2p.g2pw.simple_get_pinyin(&self.zh_text)
             }
         };
 
         debug_assert_eq!(pinyin.len(), self.phones.len());
 
-        log::debug!("pinyin: {:?}", pinyin);
+        tracing::debug!("pinyin: {:?}", pinyin);
 
         if pinyin.len() != self.phones.len() {
-            log::warn!(
+            tracing::warn!(
                 "pinyin len not equal phones len: {} != {}",
                 pinyin.len(),
                 self.phones.len()
@@ -776,7 +808,14 @@ impl ZhSentence {
             }
         }
 
-        log::debug!("phones: {:?}", self.phones);
+        if readings == Readings::Taiwan {
+            let chars: Vec<char> = self.zh_text.chars().collect();
+            if chars.len() == self.phones.len() {
+                taiwan::apply(&chars, &self.words, &mut self.phones);
+            }
+        }
+
+        tracing::debug!("phones: {:?}", self.phones);
 
         for p in &self.phones {
             match p {
@@ -795,17 +834,24 @@ impl ZhSentence {
         }
     }
 
-    fn build_phone_and_bert(&self, g2p: &G2p) -> anyhow::Result<(Tensor, Tensor)> {
-        let bert = g2p
-            .zh_bert
-            .get_text_bert(&self.zh_text, &self.word2ph, g2p.device)
-            .map_err(|e| anyhow::anyhow!("get_text_bert error: {}", e))?;
-
-        let t = Tensor::from_slice(&self.phones_ids)
-            .to_device(g2p.device)
-            .unsqueeze(0);
-
-        Ok((t, bert))
+    fn build_phone_and_bert(&self, g2p: &G2p) -> Result<Piece> {
+        let bert = match &g2p.zh_bert {
+            Some(bert) => bert.features(&self.zh_text, &self.word2ph)?,
+            None => g2p.zero_bert(self.phones_ids.len()),
+        };
+        if bert.size() != [self.phones_ids.len() as i64, BERT_DIM] {
+            return Err(GptSovitsError::Tokenization(format!(
+                "BERT features {:?} do not match {} phonemes of {:?}",
+                bert.size(),
+                self.phones_ids.len(),
+                self.zh_text
+            )));
+        }
+        Ok(Piece {
+            phones: self.phones_ids.clone(),
+            bert,
+            text: self.zh_text.clone(),
+        })
     }
 }
 
@@ -837,7 +883,7 @@ const SEPARATOR: &'static str = " ";
 
 impl EnSentence {
     fn generate_phones(&mut self, g2p: &G2p) {
-        log::trace!("EnSentence text: {:?}", self.en_text);
+        tracing::trace!("EnSentence text: {:?}", self.en_text);
         let symbols = &g2p.symbols;
         for word in &self.en_text {
             match word {
@@ -879,19 +925,24 @@ impl EnSentence {
                 }
             }
         }
-        log::trace!("EnSentence phones: {:?}", self.phones);
+        tracing::trace!("EnSentence phones: {:?}", self.phones);
     }
 
-    fn build_phone_and_bert(&self, g2p: &G2p) -> anyhow::Result<(Tensor, Tensor)> {
-        let t = Tensor::from_slice(&self.phones_ids)
-            .to_device(g2p.device)
-            .unsqueeze(0);
-        let bert = Tensor::zeros(
-            &[self.phones_ids.len() as i64, 1024],
-            (Kind::Float, g2p.device),
-        );
-
-        Ok((t, bert))
+    fn build_phone_and_bert(&self, g2p: &G2p) -> Result<Piece> {
+        let text: String = self
+            .en_text
+            .iter()
+            .map(|w| match w {
+                EnWord::Word(w) => w.as_str(),
+                EnWord::Punctuation(p) => p,
+                EnWord::A => "a",
+            })
+            .collect();
+        Ok(Piece {
+            phones: self.phones_ids.clone(),
+            bert: g2p.zero_bert(self.phones_ids.len()),
+            text,
+        })
     }
 }
 
@@ -903,19 +954,19 @@ struct JpSentence {
 
 #[cfg(feature = "enable_jp")]
 impl JpSentence {
-    fn build_phone_and_bert(&self, g2p: &G2p) -> anyhow::Result<(Tensor, Tensor)> {
+    fn build_phone_and_bert(&self, g2p: &G2p) -> Result<Piece> {
         let phones = g2p.g2p_jp.g2p(self.text.as_str());
-        log::trace!("JpSentence phones: {:?}", phones);
+        tracing::trace!("JpSentence phones: {:?}", phones);
         let symbols = &g2p.symbols;
         let phone_ids = phones
             .into_iter()
             .map(|v| get_phone_symbol(symbols, v.as_str()))
             .collect::<Vec<_>>();
-        let t = Tensor::from_slice(&phone_ids)
-            .to_device(g2p.device)
-            .unsqueeze(0);
-        let bert = Tensor::zeros(&[phone_ids.len() as i64, 1024], (Kind::Float, g2p.device));
-        Ok((t, bert))
+        Ok(Piece {
+            bert: g2p.zero_bert(phone_ids.len()),
+            phones: phone_ids,
+            text: self.text.clone(),
+        })
     }
 }
 
@@ -943,17 +994,20 @@ impl NumSentence {
         self.num_text == "-"
     }
 
-    fn to_phone_sentence(&self) -> anyhow::Result<LinkedList<Sentence>> {
-        // match self.lang {
-        //     Lang::Zh => text::num_to_zh_text(symbols, &self.num_text, last_char_is_punctuation),
-        //     Lang::En => text::num_to_en_text(symbols, &self.num_text, last_char_is_punctuation),
-        // }
+    fn to_phone_sentence(&self) -> Result<LinkedList<Sentence>> {
+        let failed = |e: &dyn std::fmt::Display| {
+            GptSovitsError::Tokenization(format!(
+                "cannot read {:?} as a number: {e}",
+                self.num_text
+            ))
+        };
         let mut builder = PhoneBuilder::new(false);
-        let pairs = num::ExprParser::parse(num::Rule::all, &self.num_text)?;
+        let pairs =
+            num::ExprParser::parse(num::Rule::all, &self.num_text).map_err(|e| failed(&e))?;
         for pair in pairs {
             match self.lang {
-                Lang::Zh => num::zh::parse_all(pair, &mut builder)?,
-                Lang::En => num::en::parse_all(pair, &mut builder)?,
+                Lang::Zh => num::zh::parse_all(pair, &mut builder).map_err(|e| failed(&e))?,
+                Lang::En => num::en::parse_all(pair, &mut builder).map_err(|e| failed(&e))?,
             }
         }
 
@@ -1033,7 +1087,7 @@ impl PhoneBuilder {
     pub fn push_text(&mut self, jieba: &jieba_rs::Jieba, text: &str) {
         let mut lang = Lang::En;
         let r = jieba.cut(text, true);
-        log::info!("jieba cut: {:?}", r);
+        tracing::debug!("jieba cut: {:?}", r);
         for t in r {
             if is_numeric(t) {
                 self.push_num_word(t);
@@ -1048,7 +1102,7 @@ impl PhoneBuilder {
                 #[cfg(feature = "enable_jp")]
                 self.push_jp_word(t);
             } else {
-                log::warn!("skip word: {:?} in {}", t, text);
+                tracing::warn!("skip word: {:?} in {}", t, text);
             }
         }
 
@@ -1063,6 +1117,7 @@ impl PhoneBuilder {
         match self.sentence.back_mut() {
             Some(Sentence::Zh(zh)) => {
                 zh.zh_text.push_str(if p == " " { "," } else { p });
+                zh.words.push(1);
                 zh.phones
                     .push(g2pw::G2PWOut::RawChar(p.chars().next().unwrap()));
             }
@@ -1100,7 +1155,7 @@ impl PhoneBuilder {
                 }));
             }
             _ => {
-                log::debug!("skip punctuation: {}", p);
+                tracing::debug!("skip punctuation: {}", p);
             }
         }
     }
@@ -1151,6 +1206,7 @@ impl PhoneBuilder {
     pub fn push_zh_word(&mut self, word: &str) {
         fn h(zh: &mut ZhSentence, word: &str) {
             zh.zh_text.push_str(word);
+            zh.words.push(word.chars().count());
             match dict::zh_word_dict(word) {
                 Some(phones) => {
                     for p in phones {
@@ -1179,6 +1235,7 @@ impl PhoneBuilder {
                     phones: Vec::new(),
                     word2ph: Vec::new(),
                     zh_text: String::new(),
+                    words: Vec::new(),
                 };
                 h(&mut zh, word);
                 self.sentence.push_back(Sentence::Zh(zh));
@@ -1231,7 +1288,6 @@ impl PhoneBuilder {
 // cargo test --package gpt_sovits_rs --lib -- text::test_cut --exact --show-output
 #[test]
 fn test_cut() {
-    env_logger::init();
     // 分词
     use jieba_rs::Jieba;
 
@@ -1289,7 +1345,6 @@ fn test_cut() {
 // cargo test --package gpt_sovits_rs --lib -- text::test_splite_text --exact --show-output
 #[test]
 fn test_splite_text() {
-    env_logger::init();
     let text = "叹息声一声接着一声，木兰姑娘当门在织布。织机停下来不再作响，只听见姑娘在叹息。\n问姑娘在思念什么，问姑娘在惦记什么。我也没有在想什么，也没有在惦记什么。\n昨夜看见征兵的文书，知道君王在大规模征募兵士，那么多卷征兵文书，每卷上都有父亲的名字。父亲没有长大成人的儿子，木兰没有兄长，木兰愿意去买来马鞍和马匹，从此替父亲去出征。到各地集市买骏马，马鞍和鞍下的垫子，马嚼子和缰绳，马鞭。早上辞别父母上路，晚上宿营在黄河边，听不见父母呼唤女儿的声音，但能听到黄河汹涌奔流的声音。";
     println!("text: {:?}", text.is_ascii());
 

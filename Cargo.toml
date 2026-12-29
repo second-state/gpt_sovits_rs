@@ -1,40 +1,99 @@
 [package]
 name = "gpt_sovits_rs"
-version = "0.7.4"
+version = "0.8.0"
 edition = "2021"
-description = "A GPT_Sovits inference lib in Rust base on pytorch"
+description = "Pure Rust inference for GPT-SoVITS text-to-speech on libtorch or Apple MLX"
 license = "MIT"
 repository = "https://github.com/second-state/gpt_sovits_rs"
-authors = ["csh <458761603@qq.com>"]
-
-exclude = ["resource/mini-bart-g2p.pt"]
+authors = ["csh <458761603@qq.com>", "Michael Yuan <michael@secondstate.io>"]
+keywords = ["tts", "text-to-speech", "gpt-sovits", "ai", "machine-learning"]
+categories = ["multimedia::audio", "science"]
+exclude = ["models/", "*.wav", ".DS_Store", "mlx-c/", "resource/mini-bart-g2p.pt"]
 
 [dependencies]
-anyhow = "1.0.87"
-# ort = { version = "2.0.0-rc.8" }
-tokenizers = { version = "0.20.0", default-features = false, features = [
-    "onig",
-] }
-tch = { version = "0.17.0" }
-wav_io = "0.1.14"
-serde_json = "1.0"
+# PyTorch bindings via libtorch (0.20 for PyTorch 2.7.1 compatibility)
+# Only used with the tch-backend feature
+tch = { version = "0.20", optional = true }
+# Exposes libtorch's resolved library directory to build.rs.
+torch-sys = { version = "0.20", optional = true }
+
+# Text frontend
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 jieba-rs = { version = "0.7", features = ["tfidf", "textrank"] }
-# grapheme_to_phoneme = "0.1"
 num2en = "1.0.0"
-log = "0.4.22"
-env_logger = "0.11.6"
 lazy_static = "1.5.0"
 regex = "1.11.0"
 pest = "2.7"
 pest_derive = "2.7"
-serde = { version = "1.0", features = ["derive"] }
 jpreprocess = { version = "0.12.0", default-features = false, features = [
     "naist-jdic",
 ], optional = true }
 
-[dev-dependencies]
-pinyin = "0.10.0"
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Checkpoint reading (PyTorch zip archives)
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Audio processing
+hound = "3.5"
+rustfft = "6"
+mp3lame-encoder = "0.2"
+flacenc = "0.5"
+audiopus = "0.2"
+audiopus_sys = { version = "0.1", features = ["static"] }
+ogg = "0.9"
+
+# HTTP and file handling
+base64 = "0.22"
+url = "2.5"
+
+# Error handling
+thiserror = "2.0"
+anyhow = "1.0"
+
+# Logging
+tracing = "0.1"
+
+# API server
+axum = { version = "0.8", features = ["multipart"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+async-stream = "0.3"
+clap = { version = "4", features = ["derive"] }
+tower-http = { version = "0.6", features = ["trace"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Load CUDA registration in downstream binaries built with --as-needed.
+libloading = { version = "0.8", optional = true }
 
 [features]
-default = []
+default = ["tch-backend"]
+# Use libtorch/PyTorch as the computation backend (default)
+tch-backend = ["dep:tch", "dep:torch-sys", "dep:libloading"]
+# Use Apple MLX as the computation backend (macOS Apple Silicon only).
+# Requires the mlx-c git submodule: `git submodule update --init --recursive`
+mlx = []
+# Japanese text frontend (kana and kanji through jpreprocess)
 enable_jp = ["jpreprocess"]
+
+[build-dependencies]
+cmake = "0.1"
+
+[[bin]]
+name = "tts"
+path = "src/bin/tts.rs"
+
+[[bin]]
+name = "voice_clone"
+path = "src/bin/voice_clone.rs"
+
+[[bin]]
+name = "api_server"
+path = "src/bin/api_server.rs"
+
+[dev-dependencies]
+tempfile = "3.14"
+pinyin = "0.10.0"
