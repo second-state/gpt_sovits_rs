@@ -1,0 +1,193 @@
+# Taiwan readings (國語) of Chinese characters and words, applied when the
+# language is zh-TW or the voice's own tag is. See src/text/taiwan.rs.
+#
+#   期 qi1>qi2        the character reads qi2 wherever it would read qi1
+#   =和 he2>han4      the same, only where the character is a word by itself
+#   垃圾 le4 se4      the word reads so; "-" keeps a syllable as it is. A word
+#                     also shields its characters from the character rules
+#   和平 溫和/温和    words alone on a line: they keep their readings, which
+#                     shields their characters from every rule here
+#   質/质             spellings that share a rule
+#
+# What is here: readings that Taiwan's Ministry of Education dictionary gives
+# and that Taiwanese speakers use in everyday speech, where the Mainland
+# standard differs. Each character rule was checked against the readings of
+# 教育部《國語辭典簡編本》: the comment shows words it was seen in.
+#
+# What is not: readings the dictionary gives but most Taiwanese speakers do
+# not use (包括 as bāoguā, 角色 as juésè, 口吃 as kǒují), and readings many
+# Taiwanese speakers use that the dictionary no longer gives. Some of the
+# latter are at the end, commented out: remove the "#" to use them.
+#
+# To change the table without rebuilding, put a file of the same name in the
+# directory GPT_SOVITS_DICT_PATH names. Its lines are read first, so they win
+# over these; a rule that changes a reading to itself (括 kuo4>kuo4) switches
+# one of these off.
+
+# --- Characters ---------------------------------------------------------
+期 qi1>qi2         # 不期 不期而遇 末期
+擊/击 ji1>ji2       # 搏擊 不堪一擊 旁敲側擊
+血 xue4>xie3       # 白血病 白血球 碧血
+微 wei1>wei2       # 卑微 防微杜漸 低微
+質/质 zhi4>zhi2     # 本質 變質 品質
+息 xi1>xi2         # 本息 鼻息 屏息
+識/识 shi2>shi4     # 辨識 不識 不識抬舉
+髮 fa4>fa3         # 白髮 披頭散髮 美髮
+危 wei1>wei2       # 病危 能源危機 臨危
+播 bo1>bo4         # 播報 播放 播弄
+跌 die1>die2       # 暴跌 暴漲暴跌 跌破
+突 tu1>tu2         # 大突破 唐突 突變
+辱 ru3>ru4         # 不辱使命 玷辱 凌辱
+究 jiu1>jiu4       # 探究 推究 歸根究柢
+惜 xi1>xi2         # 不惜 疼惜 痛惜
+檔/档 dang4>dang3   # 拍檔 排檔 滿檔
+寂 ji4>ji2         # 不甘寂寞 孤寂 寂寞
+夕 xi1>xi4         # 七夕 前夕 夕照
+伐 fa2>fa1         # 北伐 步伐 伐木
+緝/缉 ji1>qi4       # 通緝 通緝犯 通緝令
+企 qi3>qi4         # 大型企業 多國企業 關係企業
+擁/拥 yong1>yong3   # 蜂擁 前呼後擁 相擁而泣
+拙 zhuo1>zhuo2     # 笨拙 樸拙 弄巧成拙
+菌 jun1>jun4       # 病菌 黴菌 大腸桿菌
+偽/伪 wei3>wei4     # 去偽存真 虛偽 真偽
+削 xue1>xue4       # 剝削 削髮 削奪
+穴 xue2>xue4       # 墓穴 點穴 洞穴
+綜/综 zong1>zong4   # 綜理 綜論 綜括
+驟/骤 zhou4>zou4    # 步驟 急驟 驟變
+諷/讽 feng3>feng4   # 反諷 諷諫 諷刺
+築/筑 zhu4>zhu2     # 構築 建築 建築師
+酵 jiao4>xiao4     # 醱酵 醱酵乳 發酵
+帆 fan1>fan2       # 帆布 帆布袋 帆船
+蹈 dao3>dao4       # 赴湯蹈火 循規蹈矩 重蹈覆轍
+轍/辙 zhe2>che4     # 覆轍 南轅北轍 改弦易轍
+叔 shu1>shu2       # 大叔 小叔 叔父
+暫/暂 zan4>zhan4    # 短暫 暫停 暫緩
+昔 xi1>xi2         # 撫今追昔 奶昔 今非昔比
+蝸/蜗 wo1>gua1      # 蝸牛 蝸居 蝸行
+悄 qiao1>qiao3     # 靜悄悄 靜悄悄 悄悄
+攘 rang3>rang2     # 紛紛攘攘 紛紛攘攘 熙來攘往
+雌 ci2>ci1         # 信口雌黃 雌伏 雌黃
+濤/涛 tao1>tao2     # 波濤 波濤洶湧 怒濤
+堤 di1>ti2         # 防波堤 堤壩 堤防
+攜/携 xie2>xi1      # 扶老攜幼 提攜 攜帶
+咄 duo1>duo4       # 咄咄 咄咄 咄咄逼人
+姊 zi3>jie3        # 胞姊 表姊 大姊
+凸 tu1>tu2         # 凸透鏡 凸顯 凸出
+奄 yan3>yan1       # 氣息奄奄 氣息奄奄 奄奄一息
+巍 wei1>wei2       # 顫巍巍 顫巍巍 巍然
+縛/缚 fu4>fu2       # 縛雞之力 縛緊 束縛
+曳 ye4>yi4         # 拖曳 拖曳傘 隨風搖曳
+斂/敛 lian3>lian4   # 內斂 斂財 收斂
+肋 lei4>le4        # 肋骨 肋間肌 雞肋
+萎 wei3>wei1       # 凋萎 枯萎 萎靡不振
+熄 xi1>xi2         # 捻熄 熄滅 熄燈
+挾/挟 xie2>xia2     # 挾帶 挾嫌 挾持
+淑 shu1>shu2       # 嫻淑 淑德 淑女
+貯/贮 zhu4>zhu3     # 貯備 貯水 貯藏
+倏 shu1>shu4       # 倏地 倏忽 倏然
+柏 bai3>bo2        # 柏油 松柏
+紮 za1>zha2        # 包紮 結紮 紮營
+哮 xiao4>xiao1     # 咆哮 哮喘
+剽 piao1>piao4     # 剽悍 剽竊
+模 mu2>mo2         # 模板 模具
+噸/吨 dun1>dun4     # 噸位 英噸
+謔/谑 xue4>nve4     # 謔而不虐 戲謔
+櫛/栉 zhi4>jie2     # 鱗次櫛比 櫛比鱗次 櫛風沐雨
+褐 he4>he2         # 褐色 茶褐色
+泊 po1>bo2         # 湖泊 血泊
+蟄/蛰 zhe2>zhi2     # 驚蟄 蟄伏
+鞠 ju1>ju2         # 鞠躬 鞠躬盡瘁
+懾/慑 she4>zhe2     # 懾服 懾人心魄 震懾
+餾/馏 liu2>liu4     # 蒸餾 蒸餾法 蒸餾水
+曙 shu3>shu4       # 曙光 曙光乍現 曙色
+眶 kuang4>kuang1   # 奪眶而出 淚珠盈眶 熱淚盈眶
+遂 sui2>sui4       # 半身不遂 不遂
+頗/颇 po1>po3       # 頗佳 頗有 頗為可觀
+曝 bao4>pu4        # 曝光
+坊 fang2>fang1     # 磨坊
+媛 yuan4>yuan2     # 名媛
+烊 yang4>yang2     # 打烊
+劊/刽 gui4>kuai4    # 劊子手
+淆 xiao2>yao2      # 混淆 混淆不清
+擷/撷 xie2>jie2     # 擷取 採擷
+薇 wei1>wei2       # 薔薇
+錫/锡 xi1>xi2       # 錫箔紙
+汐 xi1>xi4         # 潮汐
+獺/獭 ta3>ta4       # 水獺
+椰 ye1>ye2         # 椰子
+浣 huan4>wan3      # 浣熊
+惋 wan3>wan4       # 惋惜
+氰 qing2>qing1     # 氰化物
+癬/癣 xuan3>xian3   # 白癬 癬疥 足癬
+挨 ai2>ai1         # 挨打
+俄 e2>e4           # 俄國 俄羅斯 俄文
+框 kuang4>kuang1   # 框架 邊框 相框
+嵌 qian4>qian1     # 嵌入 鑲嵌
+迹 ji4>ji1         # 痕迹 奇迹 (跡 and 蹟 already read ji1)
+绩 ji4>ji1         # 成绩 业绩 (績 already reads ji1)
+掷 zhi4>zhi2       # 投掷 (擲 already reads zhi2)
+储 chu3>chu2       # 储存 储蓄 (儲 already reads chu2)
+驯 xun4>xun2       # 驯服 (馴 already reads xun2)
+
+# --- Characters, as a word of their own ----------------------------------
+# 和 is hàn as "and" or "with" (我和你). The words below keep hé (or hè,
+# huo): the word segmenter does not know every one of them, above all in
+# Traditional characters, and would leave their 和 standing alone.
+=和 *>han4
+和平 和諧/和谐 和解 和好 和睦 和氣/和气 和藹/和蔼 和善 和順/和顺 和緩/和缓
+和風/和风 和聲/和声 和尚 和服 和弦 和約/和约 和談/和谈 和局 和親/和亲
+和樂/和乐 和美 和煦 和暢/和畅 和悅/和悦 和衷 和盤/和盘 和議/和议 和會/和会
+和數/和数 和事 和顏/和颜 和協/和协 和合 和鳴/和鸣 和婉 和暖 和棋 和音
+和牛 和食 和室 和歌 和菓子 和稀泥 和麵/和面 和牌 和詩/和诗
+飽和/饱和 溫和/温和 柔和 緩和/缓和 平和 總和/总和 共和 講和/讲和 求和
+議和/议和 媾和 謙和/谦和 祥和 隨和/随和 調和/调和 中和 協和/协和 失和
+不和 人和 違和/违和 親和/亲和 融和 附和 唱和 應和/应和 攪和/搅和 攙和/掺和
+大和 昭和 太和 永和 安和 鄭和/郑和 頤和/颐和 雍和 寬和/宽和 勸和/劝和
+言和 修和 慈和 清和 氣和/气和 一唱一和 曲高和寡 風和日麗/风和日丽
+
+# --- Words ---------------------------------------------------------------
+垃圾 le4 se4
+法國/法国 fa4 -
+法文 fa4 -
+法蘭西/法兰西 fa4 - -
+說服/说服 shui4 -
+說客/说客 shui4 -
+遊說/游说 - shui4
+蒙古 meng2 -
+擂臺/擂台 lei2 -
+寧可/宁可 ning2 -
+寧願/宁愿 ning2 -
+寧肯/宁肯 ning2 -
+# 髮 is fǎ; Simplified writes it 发, which is mostly fā (發).
+头发 - fa3
+理发 - fa3
+洗发 - fa3
+染发 - fa3
+美发 - fa3
+烫发 - fa3
+假发 - fa3
+毛发 - fa3
+白发 - fa3
+长发 - fa3
+短发 - fa3
+秀发 - fa3
+发型 fa3 -
+发廊 fa3 -
+发丝 fa3 -
+# 署 is shù for signing and arranging, shǔ for an office (署長, 官署).
+部署 - shu4
+簽署/签署 - shu4
+連署/连署 - shu4
+副署 - shu4
+署名 shu4 -
+# Words that keep a reading the character rules would change.
+人質/人质 - zhi4
+沒轍/没辙 - zhe2
+暖和 - huo5
+質押/质押 zhi4 -
+
+# --- Common in speech, not the dictionary's reading ------------------------
+# 亞/亚 ya4>ya3    # 亞洲 亞軍 東南亞
+# 誼/谊 yi4>yi2    # 友誼 聯誼
+# 液 ye4>yi4       # 液體 血液
+# 械 xie4>jie4     # 機械 器械

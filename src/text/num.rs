@@ -244,12 +244,12 @@ pub mod zh {
 
         let inner = pair.into_inner();
         for pair in inner {
-            log::debug!("{:?}", pair);
+            tracing::debug!("{:?}", pair);
             match pair.as_rule() {
                 Rule::num => parse_num(pair, builder)?,
                 Rule::pn => parse_pn(pair, builder)?,
                 Rule::word => {
-                    log::warn!("word: {:?}", pair.as_str());
+                    tracing::warn!("word: {:?}", pair.as_str());
                 }
                 _ => {
                     #[cfg(debug_assertions)]

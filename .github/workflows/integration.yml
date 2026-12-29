@@ -1,0 +1,196 @@
+name: Integration Tests
+
+on:
+  workflow_dispatch:
+
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Linux x86_64 (tch)
+            backend: tch
+            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-2.7.1.tar.gz
+            libtorch-archive: libtorch.tar.gz
+          - os: ubuntu-24.04-arm
+            name: Linux ARM64 (tch)
+            backend: tch
+            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-aarch64-2.7.1.tar.gz
+            libtorch-archive: libtorch.tar.gz
+          - os: macos-latest
+            name: macOS ARM64 (MLX)
+            backend: mlx
+
+    runs-on: ${{ matrix.os }}
+    name: Test (${{ matrix.name }})
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Init MLX submodule
+        if: matrix.backend == 'mlx'
+        run: git submodule update --init --recursive
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install automake autoconf libtool
+
+      - name: Delete Cargo.lock
+        run: rm -f Cargo.lock
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download libtorch
+        if: matrix.backend == 'tch'
+        run: curl -Lo ${{ matrix.libtorch-archive }} "${{ matrix.libtorch-url }}"
+
+      - name: Extract libtorch
+        if: matrix.backend == 'tch'
+        run: |
+          if [[ "${{ matrix.libtorch-archive }}" == *.zip ]]; then
+            unzip -q ${{ matrix.libtorch-archive }}
+          else
+            tar xzf ${{ matrix.libtorch-archive }}
+          fi
+
+      - name: Set linker rpath-link (Linux only)
+        if: runner.os == 'Linux' && matrix.backend == 'tch'
+        run: echo "RUSTFLAGS=-C link-arg=-Wl,-rpath-link,${{ github.workspace }}/libtorch/lib" >> "$GITHUB_ENV"
+
+      - name: Build (tch)
+        if: matrix.backend == 'tch'
+        env:
+          LIBTORCH: ${{ github.workspace }}/libtorch
+          LIBTORCH_BYPASS_VERSION_CHECK: "1"
+        run: cargo build --release
+
+      - name: Build (MLX)
+        if: matrix.backend == 'mlx'
+        run: cargo build --release --no-default-features --features mlx
+
+      - name: Build examples
+        if: matrix.backend == 'tch'
+        env:
+          LIBTORCH: ${{ github.workspace }}/libtorch
+          LIBTORCH_BYPASS_VERSION_CHECK: "1"
+        run: cargo build --examples --release
+
+      - name: Set library path (Linux)
+        if: runner.os == 'Linux' && matrix.backend == 'tch'
+        run: echo "LD_LIBRARY_PATH=${{ github.workspace }}/libtorch/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+
+      - name: Download models
+        run: ./scripts/download_models.sh models/GPT-SoVITS v2ProPlus v5turbo
+
+      - name: Inspect checkpoints
+        run: ./target/release/examples/test_weights models/GPT-SoVITS/s1v3.ckpt models/GPT-SoVITS/v2Pro
+
+      - name: Generate Chinese audio (v2ProPlus)
+        run: |
+          ./target/release/tts --version v2ProPlus --seed 1 \
+            models/GPT-SoVITS \
+            "你好！这是语音合成系统的持续集成测试。" \
+            yating zh
+          mv output.wav v2proplus_chinese.wav
+
+      - name: Generate English audio (v2ProPlus)
+        run: |
+          ./target/release/tts --version v2ProPlus --seed 1 \
+            models/GPT-SoVITS \
+            "Hello! This is a test of the GPT-SoVITS system running on CI." \
+            claire en
+          mv output.wav v2proplus_english.wav
+
+      - name: Generate mixed-language audio, streamed (v2ProPlus)
+        run: |
+          ./target/release/tts --version v2ProPlus --seed 1 --stream \
+            models/GPT-SoVITS \
+            "今天我们来测试一下 streaming 模式，看看效果怎么样。" \
+            yating auto
+          mv output.wav v2proplus_stream.wav
+
+      - name: Voice clone (v5turbo)
+        run: |
+          ./target/release/voice_clone --version v5turbo --seed 1 \
+            models/GPT-SoVITS \
+            reference_audio/ryan_zh.wav \
+            "这是用最新的模型做的声音克隆测试。" zh
+          test -s output_voice_clone.wav
+
+      - name: API server tests (registered voice + voice clone, stream + non-stream)
+        run: |
+          ./target/release/api_server models/GPT-SoVITS --port 8080 &
+          API_PID=$!
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:8080/health > /dev/null && break
+            sleep 2
+          done
+
+          echo "=== API: voices ==="
+          curl -sf http://127.0.0.1:8080/v1/voices | grep -q yating
+
+          echo "=== API: registered voice, non-streaming, WAV ==="
+          curl -sf -X POST http://127.0.0.1:8080/v1/audio/speech \
+            -H "Content-Type: application/json" \
+            -d '{"input":"Hello, this is an API server test with a registered voice.","voice":"claire","language":"en","response_format":"wav"}' \
+            -o api_voice_nostream.wav
+          test -s api_voice_nostream.wav
+
+          echo "=== API: OpenAI voice name, non-streaming, MP3 ==="
+          curl -sf -X POST http://127.0.0.1:8080/v1/audio/speech \
+            -H "Content-Type: application/json" \
+            -d '{"input":"Hello, this is an MP3 format test.","voice":"alloy","language":"en","response_format":"mp3"}' \
+            -o api_voice_nostream.mp3
+          test -s api_voice_nostream.mp3
+
+          echo "=== API: registered voice, streaming, PCM ==="
+          curl -sf -X POST http://127.0.0.1:8080/v1/audio/speech \
+            -H "Content-Type: application/json" \
+            -d '{"input":"你好，这是流式语音合成的测试。","voice":"yating","language":"zh","response_format":"pcm","stream":true}' \
+            -o api_voice_stream.raw
+          grep -q "speech.audio.done" api_voice_stream.raw
+          grep -q "speech.audio.delta" api_voice_stream.raw
+
+          echo "=== API: voice clone, non-streaming, WAV ==="
+          python3 -c "
+          import base64, json
+          b64 = base64.b64encode(open('reference_audio/ryan_zh.wav','rb').read()).decode()
+          json.dump({
+            'input':'这是通过接口进行的声音克隆测试。',
+            'language':'zh','response_format':'wav',
+            'audio_sample':b64,
+            'audio_sample_text':open('reference_audio/ryan_zh.txt').read().strip()
+          }, open('clone_request.json','w'))
+          "
+          curl -sf -X POST http://127.0.0.1:8080/v1/audio/speech \
+            -H "Content-Type: application/json" \
+            -d @clone_request.json \
+            -o api_clone_nostream.wav
+          test -s api_clone_nostream.wav
+
+          echo "=== API: bad request ==="
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8080/v1/audio/speech \
+            -H "Content-Type: application/json" -d '{"input":"hi","voice":"nobody"}')
+          test "$code" = "400"
+
+          kill $API_PID || true
+          echo "All API server tests passed"
+
+      - name: Long text chunking - tts
+        run: |
+          ./target/release/tts --version v2ProPlus --seed 1 \
+            models/GPT-SoVITS \
+            "第一句话比较短。第二句话稍微长一点，用来测试多个句子的合成。Then the third sentence switches to English, to exercise the mixed-language path. 最后一句话结束这段测试。" \
+            yating auto
+          mv output.wav long_text.wav
+
+      - name: Upload audio artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-${{ matrix.backend }}-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            *.wav
+            *.mp3
