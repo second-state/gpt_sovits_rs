@@ -105,7 +105,7 @@ under which licenses.
 |-----------|--------|-------|
 | `v2ProPlus` | 32 kHz | Fastest. Streams audio while a sentence is still being generated |
 | `v2Pro` | 32 kHz | A smaller `v2ProPlus` |
-| `v5turbo` | 48 kHz | Closer to the reference voice. About 1.5 times the compute of `v2ProPlus` |
+| `v5turbo` | 48 kHz | Closer to the reference voice. About twice the compute of `v2ProPlus` |
 | `v5dev` | 48 kHz | `v5turbo` before distillation: 32 steps instead of 4, about 8 times slower |
 | `v4` | 48 kHz | The previous flow-matching release |
 
@@ -122,8 +122,8 @@ highest at any moment including startup.
 
 | `VERSION` | Time per second of audio | Memory at rest | Peak memory |
 |-----------|--------------------------|----------------|-------------|
-| `v2ProPlus` | 0.13 s | 4.2 to 5.0 GB | 7.5 GB |
-| `v5turbo` | 0.23 s | 4.6 to 5.6 GB | 7.5 GB |
+| `v2ProPlus` | 0.10 s | 1.9 GB | 2.6 GB |
+| `v5turbo` | 0.21 s | 2.4 to 2.5 GB | 3.1 GB |
 
 Memory stayed level over those requests.
 
@@ -175,7 +175,7 @@ The fields are those of the qwen3_tts_rs server, so one client works with both.
 | `language` | `auto` (default), `chinese`, `english`; or the code: `zh`, `en`. It tells the text reader how to read digits and symbols: Chinese and English words are recognized in any text, and the accent comes from the voice. `zh-TW` reads Chinese words with Taiwan's readings and `zh-CN` with the Mainland's; without a region the voice's `.lang` file decides |
 | `response_format` | `wav` (default), `mp3`, `flac`, `opus`, `ogg`, `pcm` |
 | `speed` | 0.25 to 4.0 (default 1.0) |
-| `stream` | `true` for server-sent events; requires `response_format: "pcm"` |
+| `stream` | `true` for server-sent events; requires `response_format: "pcm"`. Use `VERSION=v2ProPlus` for streaming: it sends the first audio in under a second, while the other versions send whole pieces of up to 50 words |
 | `stream_frames` | 1 to 64; with `stream`, sends audio every N × 80 ms. `v2Pro` and `v2ProPlus` only: the other versions stream sentence by sentence |
 | `max_pause_ms` | Shortens pauses longer than this |
 | `audio_sample`, `audio_sample_text` | Voice cloning: a base64 WAV (3 to 10 seconds) and its transcript (both required) |
@@ -215,6 +215,46 @@ project README documents every field.
 
 ```bash
 ./bin/tts models/@MODEL@ "你好，世界。" @VOICE@ zh --version @VERSION@ --voices voices --output hello.wav
+```
+
+## Licenses
+
+The English pronouncing dictionary compiled into the binaries (`resource/cmudict.txt`) is derived from [CMUdict](http://www.speech.cs.cmu.edu/cgi-bin/cmudict), which has its own license:
+
+```
+Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+   The contents of this file are deemed to be source code.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in
+   the documentation and/or other materials provided with the
+   distribution.
+
+This work was supported in part by funding from the Defense Advanced
+Research Projects Agency, the Office of Naval Research and the National
+Science Foundation of the United States of America, and by member
+companies of the Carnegie Mellon Sphinx Speech Consortium. We acknowledge
+the contributions of many volunteers to the expansion and improvement of
+this dictionary.
+
+THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND
+ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY
+NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ## Updating
