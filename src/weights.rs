@@ -431,8 +431,9 @@ fn load_torch(path: &Path) -> Result<Checkpoint> {
 
     let pickle_name = archive
         .file_names()
-        .find(|n| n.ends_with("/data.pkl") || *n == "data.pkl")
-        .map(str::to_string)
+        .flatten()
+        .find(|n| n.ends_with("/data.pkl") || n == "data.pkl")
+        .map(String::from)
         .ok_or_else(|| load_err(path, "no data.pkl in archive"))?;
     let root = pickle_name.trim_end_matches("data.pkl").to_string();
     let mut pickled = Vec::new();
@@ -482,9 +483,9 @@ fn load_torch(path: &Path) -> Result<Checkpoint> {
             .by_name(&format!("{root}data/{key}"))
             .map_err(|e| load_err(path, format!("storage {key}: {e}")))?;
         // Storages are normally stored as they are, so the file holds them.
-        let at = entry.data_start() as usize;
+        let at = entry.data_start().unwrap_or(u64::MAX) as usize;
         let stored = (entry.compression() == zip::CompressionMethod::Stored)
-            .then(|| file.bytes().get(at..at + entry.size() as usize))
+            .then(|| file.bytes().get(at..at.checked_add(entry.size() as usize)?))
             .flatten();
         let bytes = match stored {
             Some(bytes) => bytes,
