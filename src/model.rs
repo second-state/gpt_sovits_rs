@@ -40,10 +40,11 @@ const REFERENCE_SAMPLE_RATE: u32 = 32000;
 const SSL_TAIL_SAMPLES: usize = 9600;
 
 /// Freed buffers MLX may keep for reuse. Without a limit the cache grows with
-/// every new sentence length; a few hundred megabytes hold the buffers the
-/// token loop asks for again and again.
+/// every new sentence length. This much holds the small buffers the token
+/// loop asks for again and again; more was measured to add memory and no
+/// speed.
 #[cfg(feature = "mlx")]
-const MLX_BUFFER_CACHE_BYTES: usize = 256 << 20;
+const MLX_BUFFER_CACHE_BYTES: usize = 64 << 20;
 
 /// Sentences are grouped into pieces of at most this many characters (words
 /// for English text) that are synthesized one at a time.
@@ -335,8 +336,12 @@ impl GptSovitsModel {
         // process grows by gigabytes. Set the limit before loading.
         #[cfg(feature = "mlx")]
         crate::backend::mlx::stream::set_cache_limit(MLX_BUFFER_CACHE_BYTES);
-        let weights =
-            |c: Checkpoint, path: &Path| Weights::new(c.tensors, device, dtype, source(path));
+        // The models keep the half precision their checkpoints have and
+        // widen it as they compute (`Weights::keep_half`): the same results
+        // in much less memory.
+        let weights = |c: Checkpoint, path: &Path| {
+            Weights::new(c.tensors, device, dtype, source(path)).keep_half()
+        };
 
         let c = open(&files.t2s)?;
         let config = T2SConfig::from_checkpoint(&c.config)?;

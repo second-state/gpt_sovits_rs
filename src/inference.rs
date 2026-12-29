@@ -56,11 +56,20 @@ struct Block {
     heads: i64,
 }
 
-/// Keys and values of one block, `[1, heads, T, head_dim]`.
-struct LayerCache {
-    k: Tensor,
-    v: Tensor,
+/// Keys and values of one block.
+enum LayerCache {
+    /// `[1, heads, T, head_dim]` each, extended by concatenation.
+    Split { k: Tensor, v: Tensor },
+    /// One row per position, its key then its value, in a table
+    /// `[capacity, 2 * dim]` of which `len` rows are in use. Extending it
+    /// writes one row, where concatenation copies them all.
+    #[cfg(feature = "mlx")]
+    Rows { rows: Tensor, len: i64 },
 }
+
+/// Rows a [`LayerCache::Rows`] table grows by when it is full.
+#[cfg(feature = "mlx")]
+const CACHE_ROWS: i64 = 256;
 
 impl Block {
     fn load(w: &mut Weights, prefix: &str, heads: i64) -> Result<Self> {
@@ -90,10 +99,15 @@ impl Block {
         })
     }
 
-    fn finish(&self, x: &Tensor, attention: &Tensor) -> Tensor {
+    /// Head-separated `[1, heads, L, head_dim]` back to `[1, L, dim]`.
+    fn join(x: &Tensor) -> Tensor {
         let size = x.size();
-        let attention = attention.transpose(1, 2).reshape(&[1, size[1], size[2]]);
-        let x = self.norm1.forward(&(x + self.out.forward(&attention)));
+        x.transpose(1, 2).reshape(&[1, size[2], size[1] * size[3]])
+    }
+
+    /// The rest of the block after attention, `[1, L, dim]`.
+    fn finish(&self, x: &Tensor, attention: &Tensor) -> Tensor {
+        let x = self.norm1.forward(&(x + self.out.forward(attention)));
         let mlp = self.linear2.forward(&self.linear1.forward(&x).relu());
         self.norm2.forward(&(&x + mlp))
     }
@@ -101,17 +115,42 @@ impl Block {
     /// Run the whole prompt under `mask` and start this block's cache.
     fn prompt(&self, x: &Tensor, mask: &Tensor) -> (Tensor, LayerCache) {
         let [q, k, v] = self.project(x);
-        let attention = Tensor::attention(&q, &k, &v, Some(mask));
-        (self.finish(x, &attention), LayerCache { k, v })
+        let attention = Self::join(&Tensor::attention(&q, &k, &v, Some(mask)));
+        let out = self.finish(x, &attention);
+        #[cfg(feature = "mlx")]
+        if Tensor::attends_rows(x.kind(), q.size()[3]) {
+            let rows = Tensor::cat(&[Self::join(&k), Self::join(&v)], 2).squeeze_dim(0);
+            let len = rows.size()[0];
+            return (out, LayerCache::Rows { rows, len });
+        }
+        (out, LayerCache::Split { k, v })
     }
 
     /// Run one new position against the cache.
     fn step(&self, x: &Tensor, cache: &mut LayerCache) -> Tensor {
-        let [q, k, v] = self.project(x);
-        cache.k = Tensor::cat(&[cache.k.shallow_clone(), k], 2);
-        cache.v = Tensor::cat(&[cache.v.shallow_clone(), v], 2);
-        let attention = Tensor::attention(&q, &cache.k, &cache.v, None);
-        self.finish(x, &attention)
+        match cache {
+            LayerCache::Split { k, v } => {
+                let [q, new_k, new_v] = self.project(x);
+                *k = Tensor::cat(&[k.shallow_clone(), new_k], 2);
+                *v = Tensor::cat(&[v.shallow_clone(), new_v], 2);
+                let attention = Self::join(&Tensor::attention(&q, k, v, None));
+                self.finish(x, &attention)
+            }
+            #[cfg(feature = "mlx")]
+            LayerCache::Rows { rows, len } => {
+                let qkv = self.qkv.forward(x);
+                let dim = x.numel();
+                if *len == rows.size()[0] {
+                    let more = Tensor::zeros(&[CACHE_ROWS, 2 * dim], x.kind(), x.device());
+                    *rows = Tensor::cat(&[rows.shallow_clone(), more], 0);
+                }
+                let row = qkv.narrow(2, dim, 2 * dim).view(&[1, 2 * dim]);
+                *rows = rows.set_rows(*len, &row);
+                *len += 1;
+                let attention = Tensor::attend_rows(&qkv, rows, *len).view(&x.size());
+                self.finish(x, &attention)
+            }
+        }
     }
 }
 

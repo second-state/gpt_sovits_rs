@@ -76,7 +76,7 @@ mod sovits {
         let c = checkpoint(models, file(version));
         assert_eq!(ModelVersion::detect(&c, file(version)).unwrap(), version);
         let config = SovitsConfig::from_checkpoint(&c.config, version).unwrap();
-        let mut w = Weights::new(c.tensors, device(), DType::Float32, file(version));
+        let mut w = Weights::new(c.tensors, device(), DType::Float32, file(version)).keep_half();
         let model = if version.is_vits() {
             Sovits::load(&mut w, config, None).unwrap()
         } else {

@@ -4,7 +4,7 @@
 //! Measure synthesis separately from model loading, stage by stage.
 //!
 //! Usage:
-//!   benchmark <model_path> [--version v5turbo] [--runs 3] [--text "..."]
+//!   benchmark <model_path> [--version v5turbo] [--runs 3] [--text "..."] [--memory]
 //!
 //! Each run synthesizes the same sentence with the same seed. The first run
 //! includes warm-up (kernel compilation on Metal, thread pools on the CPU),
@@ -53,6 +53,9 @@ struct Args {
     /// Seed of every run.
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    /// Print memory use after loading, after the voice prompt and at the end.
+    #[arg(long)]
+    memory: bool,
     /// Save the last waveform.
     #[arg(long)]
     output: Option<String>,
@@ -76,6 +79,55 @@ impl Timing {
     }
 }
 
+/// The process's physical memory footprint in bytes (what Activity Monitor
+/// shows as "Memory") and the highest it has been, or `None` where the
+/// system does not report them.
+fn footprint() -> Option<(u64, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        // `rusage_info_v4` of <sys/resource.h>: a 16-byte UUID, then 35
+        // 64-bit counters, of which `ri_phys_footprint` is the eighth and
+        // `ri_lifetime_max_phys_footprint` the twenty-ninth.
+        #[repr(C)]
+        struct RusageInfo {
+            uuid: [u8; 16],
+            counters: [u64; 35],
+        }
+        extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfo) -> i32;
+        }
+        let mut info = RusageInfo {
+            uuid: [0; 16],
+            counters: [0; 35],
+        };
+        // SAFETY: flavor 4 writes exactly one `rusage_info_v4`.
+        let status = unsafe { proc_pid_rusage(std::process::id() as i32, 4, &mut info) };
+        (status == 0).then_some((info.counters[7], info.counters[28]))
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// Print the memory in use after `stage`.
+fn report_memory(stage: &str) {
+    let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
+    let mut line = format!("Memory after {stage}:");
+    if let Some((now, peak)) = footprint() {
+        line += &format!(" footprint {:.0} MB, peak {:.0} MB", mb(now), mb(peak));
+    }
+    #[cfg(feature = "mlx")]
+    {
+        let m = gpt_sovits_rs::backend::mlx::stream::memory_use();
+        line += &format!(
+            " (MLX: {:.0} MB in arrays, {:.0} MB cached, peak {:.0} MB)",
+            mb(m.active as u64),
+            mb(m.cache as u64),
+            mb(m.peak as u64)
+        );
+    }
+    println!("{line}");
+}
+
 fn main() -> anyhow::Result<()> {
     gpt_sovits_rs::init_cli_logging();
     let args = Args::parse();
@@ -91,6 +143,9 @@ fn main() -> anyhow::Result<()> {
     let files = ModelFiles::pretrained(&args.model_path, version);
     let model = GptSovitsModel::from_files(&files, device, args.precision)?;
     println!("Load:            {:7.2}s", started.elapsed().as_secs_f64());
+    if args.memory {
+        report_memory("load");
+    }
 
     let transcript = std::fs::read_to_string(args.reference.with_extension("txt"))
         .with_context(|| format!("transcript of {}", args.reference.display()))?;
@@ -101,6 +156,9 @@ fn main() -> anyhow::Result<()> {
         Language::Auto,
     )?;
     println!("Voice prompt:    {:7.2}s", started.elapsed().as_secs_f64());
+    if args.memory {
+        report_memory("voice prompt");
+    }
 
     let options = DecodeOptions {
         steps: args.sample_steps,
@@ -164,6 +222,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     let best = best.expect("at least one run");
+    if args.memory {
+        report_memory(&format!("{} runs", args.runs));
+    }
     println!(
         "\nBest of {}: {:.2}s for {:.2}s of audio (RTF {:.2}), {} tokens at {:.1} tokens/s",
         args.runs,

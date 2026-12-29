@@ -5,7 +5,7 @@
 //! maps the prior to the decoder's latent, and the HiFi-GAN generator.
 
 use crate::error::{GptSovitsError, Result};
-use crate::layers::{Conv1d, ConvConfig, ConvTranspose1d};
+use crate::layers::{from_native, to_native, Conv1d, ConvConfig, ConvTranspose1d};
 use crate::tensor::Tensor;
 use crate::weights::Weights;
 
@@ -138,26 +138,36 @@ impl ResBlock {
         let mut convs1 = Vec::new();
         let mut convs2 = Vec::new();
         for (i, &dilation) in dilations.iter().enumerate() {
-            convs1.push(Conv1d::load(
+            convs1.push(Conv1d::load_wide(
                 w,
                 &format!("{prefix}.convs1.{i}"),
                 ConvConfig::same(kernel, dilation),
+                true,
+                true,
             )?);
-            convs2.push(Conv1d::load(
+            convs2.push(Conv1d::load_wide(
                 w,
                 &format!("{prefix}.convs2.{i}"),
                 ConvConfig::same(kernel, 1),
+                true,
+                true,
             )?);
         }
         Ok(Self { convs1, convs2 })
     }
 
-    fn forward(&self, x: &Tensor) -> Tensor {
+    /// `x` in the backend's convolution layout and `active`, its leaky ReLU,
+    /// which every block of a stage starts from.
+    fn forward(&self, x: &Tensor, active: &Tensor) -> Tensor {
         let mut x = x.shallow_clone();
-        for (c1, c2) in self.convs1.iter().zip(&self.convs2) {
-            let y = c1.forward(&x.leaky_relu(LRELU_SLOPE));
-            let y = c2.forward(&y.leaky_relu(LRELU_SLOPE));
-            x += y;
+        let mut active = active.shallow_clone();
+        let last = self.convs1.len() - 1;
+        for (i, (c1, c2)) in self.convs1.iter().zip(&self.convs2).enumerate() {
+            let y = c1.forward_native_leaky_relu(&active, LRELU_SLOPE);
+            x = c2.forward_native_plus(&y, &x);
+            if i < last {
+                active = x.leaky_relu(LRELU_SLOPE);
+            }
         }
         x
     }
@@ -208,11 +218,16 @@ impl Generator {
             .zip(config.upsample_kernel_sizes)
             .enumerate()
         {
-            ups.push(ConvTranspose1d::load(
+            // A stage whose width MLX handles badly runs wider, with the
+            // added channels zero from the upsampling layer that feeds it to
+            // the layer that reads it.
+            ups.push(ConvTranspose1d::load_wide(
                 w,
                 &name(&format!("ups.{i}")),
                 rate,
                 (kernel - rate) / 2,
+                i > 0,
+                true,
             )?);
             for (j, (&k, dilations)) in config
                 .resblock_kernel_sizes
@@ -238,7 +253,13 @@ impl Generator {
             },
             ups,
             resblocks,
-            conv_post: Conv1d::load(w, &name("conv_post"), ConvConfig::padded(3))?,
+            conv_post: Conv1d::load_wide(
+                w,
+                &name("conv_post"),
+                ConvConfig::padded(3),
+                true,
+                false,
+            )?,
             kernels: config.resblock_kernel_sizes.len(),
             hop: config.upsample_rates.iter().product(),
         })
@@ -252,20 +273,37 @@ impl Generator {
     /// `x`: `[1, C, T]`. `g`: `[1, gin, 1]` for a conditioned generator.
     /// Returns `[1, 1, T * hop]` in `[-1, 1]`.
     pub(crate) fn forward(&self, x: &Tensor, g: Option<&Tensor>) -> Tensor {
-        let mut x = self.conv_pre.forward(x);
+        // Everything between the first and the last layer stays in the
+        // backend's convolution layout.
+        let mut x = self.conv_pre.forward_native(&to_native(x));
         if let (Some(cond), Some(g)) = (&self.cond, g) {
-            x += cond.forward(g);
-        }
-        for (i, up) in self.ups.iter().enumerate() {
-            x = up.forward(&x.leaky_relu(LRELU_SLOPE));
-            let blocks = &self.resblocks[i * self.kernels..(i + 1) * self.kernels];
-            let mut sum = blocks[0].forward(&x);
-            for block in &blocks[1..] {
-                sum += block.forward(&x);
-            }
-            x = sum * (1.0 / self.kernels as f64);
+            x += cond.forward_native(&to_native(g));
         }
         // The last activation uses PyTorch's default slope, not LRELU_SLOPE.
-        self.conv_post.forward(&x.leaky_relu(0.01)).tanh()
+        let last = self.ups.len().saturating_sub(1);
+        let mut active = x.leaky_relu(if self.ups.is_empty() {
+            0.01
+        } else {
+            LRELU_SLOPE
+        });
+        for (i, up) in self.ups.iter().enumerate() {
+            x = up.forward_native(&active);
+            let start = x.leaky_relu(LRELU_SLOPE);
+            let outputs: Vec<Tensor> = self.resblocks[i * self.kernels..(i + 1) * self.kernels]
+                .iter()
+                .map(|block| {
+                    // Each block is computed before the next is recorded.
+                    // The arrays grow from stage to stage and MLX holds
+                    // every intermediate result of what it has recorded, so
+                    // this keeps those of only one block in memory.
+                    let y = block.forward(&x, &start);
+                    y.eval();
+                    y
+                })
+                .collect();
+            let slope = if i < last { LRELU_SLOPE } else { 0.01 };
+            active = Tensor::mean_leaky_relu(&outputs, slope);
+        }
+        from_native(&self.conv_post.forward_native(&active).tanh())
     }
 }

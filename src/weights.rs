@@ -10,7 +10,9 @@
 //!
 //! Tensors are first read to host memory as [`HostTensor`]s. Layers take them
 //! from a [`Weights`] set, which moves each one to the compute device as it
-//! is claimed, so a checkpoint is never held twice.
+//! is claimed, so a checkpoint is never held twice. Half-precision tensors,
+//! which is what the published checkpoints hold, are not read at all until
+//! then: they stay in the mapped file ([`HalfData`]).
 
 pub mod pickle;
 
@@ -20,12 +22,136 @@ use pickle::{Element, TensorRef, Value};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
+
+/// A file mapped into memory for reading. A checkpoint read this way costs
+/// no heap memory, which matters because the macOS allocator keeps freed
+/// blocks of this size and counts them against the process.
+struct FileMap {
+    start: *const u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is read-only and lives until the value is dropped.
+unsafe impl Send for FileMap {}
+unsafe impl Sync for FileMap {}
+
+#[cfg(unix)]
+extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+
+impl FileMap {
+    #[cfg(unix)]
+    fn open(file: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let len = file.metadata()?.len() as usize;
+        const PROT_READ: i32 = 1;
+        const MAP_PRIVATE: i32 = 2;
+        // SAFETY: a new private read-only mapping of an open file; the
+        // result is checked before use.
+        let start = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ,
+                MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if start as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { start, len })
+    }
+
+    /// Without `mmap` the file is read to the heap.
+    #[cfg(not(unix))]
+    fn open(mut file: &std::fs::File) -> std::io::Result<Self> {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut bytes)?;
+        let bytes = Box::leak(bytes.into_boxed_slice());
+        Ok(Self {
+            start: bytes.as_ptr(),
+            len: bytes.len(),
+        })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `start` and `len` describe the mapping made in `open`.
+        unsafe { std::slice::from_raw_parts(self.start, self.len) }
+    }
+}
+
+impl Drop for FileMap {
+    fn drop(&mut self) {
+        // SAFETY: undoes what `open` did, once.
+        unsafe {
+            #[cfg(unix)]
+            munmap(self.start as *mut u8, self.len);
+            #[cfg(not(unix))]
+            drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                self.start as *mut u8,
+                self.len,
+            )));
+        }
+    }
+}
+
+/// IEEE half-precision values as a checkpoint file stores them: a packed
+/// little-endian range of the mapped file.
+#[derive(Clone)]
+pub struct HalfData {
+    file: Arc<FileMap>,
+    start: usize,
+    count: usize,
+}
+
+impl HalfData {
+    /// A range of `count` values at byte `start`, if the file holds it.
+    fn new(file: &Arc<FileMap>, start: usize, count: usize) -> Option<Self> {
+        (start.checked_add(count.checked_mul(2)?)? <= file.len).then(|| Self {
+            file: file.clone(),
+            start,
+            count,
+        })
+    }
+
+    /// The values as little-endian bytes, two per value.
+    pub fn bytes(&self) -> &[u8] {
+        &self.file.bytes()[self.start..self.start + 2 * self.count]
+    }
+
+    /// The values, widened.
+    pub fn values(&self) -> impl Iterator<Item = f32> + '_ {
+        self.bytes()
+            .chunks_exact(2)
+            .map(|b| pickle::f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+    }
+}
+
+impl std::fmt::Debug for HalfData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HalfData({} values)", self.count)
+    }
+}
+
+impl PartialEq for HalfData {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
 
 /// Tensor data in host memory.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostData {
-    /// Floating point values, whatever their width on disk.
+    /// Floating point values.
     F32(Vec<f32>),
+    /// Half-precision values still in the checkpoint file.
+    F16(HalfData),
     /// Integer and boolean values.
     I64(Vec<i64>),
 }
@@ -54,10 +180,11 @@ impl HostTensor {
         self.shape.iter().product::<i64>() as usize
     }
 
-    /// The float values. Integer tensors are converted.
+    /// The float values. Half-precision and integer tensors are converted.
     pub fn f32(&self) -> std::borrow::Cow<'_, [f32]> {
         match &self.data {
             HostData::F32(v) => std::borrow::Cow::Borrowed(v),
+            HostData::F16(v) => std::borrow::Cow::Owned(v.values().collect()),
             HostData::I64(v) => std::borrow::Cow::Owned(v.iter().map(|&x| x as f32).collect()),
         }
     }
@@ -67,6 +194,7 @@ impl HostTensor {
         match &self.data {
             HostData::I64(v) => std::borrow::Cow::Borrowed(v),
             HostData::F32(v) => std::borrow::Cow::Owned(v.iter().map(|&x| x as i64).collect()),
+            HostData::F16(v) => std::borrow::Cow::Owned(v.values().map(|x| x as i64).collect()),
         }
     }
 
@@ -74,6 +202,23 @@ impl HostTensor {
     pub fn to_tensor(&self, device: Device, dtype: DType) -> Tensor {
         match &self.data {
             HostData::F32(v) => Tensor::from_slice_f32(v)
+                .view(&self.shape)
+                .to_device(device)
+                .to_dtype(dtype),
+            // MLX takes the half-precision values as they are and widens
+            // them on the device, which is much faster than on the host.
+            #[cfg(feature = "mlx")]
+            HostData::F16(v) => {
+                let tensor = Tensor::from_half_bytes(v.bytes())
+                    .view(&self.shape)
+                    .to_dtype(dtype);
+                // Convert now, so that the half-precision copy is released
+                // here and not when the weight is first used.
+                tensor.eval();
+                tensor
+            }
+            #[cfg(not(feature = "mlx"))]
+            HostData::F16(_) => Tensor::from_slice_f32(&self.f32())
                 .view(&self.shape)
                 .to_device(device)
                 .to_dtype(dtype),
@@ -141,7 +286,27 @@ fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// Decode `count` elements starting at element `offset` of a raw storage.
+/// Decode the view `t` of a raw storage. `at` says where in the checkpoint
+/// file the storage starts, when the file holds it as it is: a packed
+/// half-precision view then stays in the file.
+fn read_view(
+    at: Option<(&Arc<FileMap>, usize)>,
+    bytes: &[u8],
+    element: Element,
+    shape: &[usize],
+    t: &TensorRef,
+) -> Option<HostData> {
+    if let (Some((file, at)), Element::F16) = (at, element) {
+        let numel: usize = shape.iter().product();
+        if t.stride == contiguous_strides(shape) {
+            bytes.get(t.offset * 2..(t.offset + numel) * 2)?;
+            return HalfData::new(file, at + t.offset * 2, numel).map(HostData::F16);
+        }
+    }
+    decode(bytes, element, shape, t)
+}
+
+/// Decode the view `t` of a raw storage to host memory.
 fn decode(bytes: &[u8], element: Element, shape: &[usize], t: &TensorRef) -> Option<HostData> {
     let size = element.size();
     let numel: usize = shape.iter().product();
@@ -162,6 +327,16 @@ fn decode(bytes: &[u8], element: Element, shape: &[usize], t: &TensorRef) -> Opt
         }))
     };
     let at = |pos: usize| bytes.get(pos * size..pos * size + size);
+    // The common case of single precision, a packed view, is read in one pass.
+    if element == Element::F32 && t.stride == contiguous_strides(shape) {
+        let packed = bytes.get(t.offset * size..(t.offset + numel) * size)?;
+        return Some(HostData::F32(
+            packed
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+        ));
+    }
     Some(match element {
         Element::F16 => HostData::F32(
             positions
@@ -300,15 +475,28 @@ fn load_torch(path: &Path) -> Result<Checkpoint> {
             .push((name.as_str(), t));
     }
     let mut tensors = HashMap::with_capacity(refs.len());
-    let mut bytes = Vec::new();
+    let file = Arc::new(FileMap::open(&std::fs::File::open(path)?)?);
+    let mut inflated = Vec::new();
     for (key, users) in by_storage {
-        bytes.clear();
-        archive
+        let mut entry = archive
             .by_name(&format!("{root}data/{key}"))
-            .map_err(|e| load_err(path, format!("storage {key}: {e}")))?
-            .read_to_end(&mut bytes)?;
+            .map_err(|e| load_err(path, format!("storage {key}: {e}")))?;
+        // Storages are normally stored as they are, so the file holds them.
+        let at = entry.data_start() as usize;
+        let stored = (entry.compression() == zip::CompressionMethod::Stored)
+            .then(|| file.bytes().get(at..at + entry.size() as usize))
+            .flatten();
+        let bytes = match stored {
+            Some(bytes) => bytes,
+            None => {
+                inflated.clear();
+                entry.read_to_end(&mut inflated)?;
+                &inflated[..]
+            }
+        };
+        let at = stored.map(|_| (&file, at));
         for (name, t) in users {
-            let data = decode(&bytes, t.storage.element, &t.shape, t)
+            let data = read_view(at, bytes, t.storage.element, &t.shape, t)
                 .ok_or_else(|| load_err(path, format!("tensor {name} reads past its storage")))?;
             tensors.insert(
                 name.to_string(),
@@ -340,8 +528,9 @@ fn load_safetensors(path: &Path) -> Result<Checkpoint> {
     let mut header = vec![0u8; len];
     file.read_exact(&mut header)?;
     let header: serde_json::Value = serde_json::from_slice(&header)?;
-    let mut body = Vec::new();
-    file.read_to_end(&mut body)?;
+    let file = Arc::new(FileMap::open(&file)?);
+    let body_at = 8 + len;
+    let body = file.bytes().get(body_at..).unwrap_or_default();
 
     let mut tensors = HashMap::new();
     let entries = header
@@ -395,7 +584,8 @@ fn load_safetensors(path: &Path) -> Result<Checkpoint> {
             stride: contiguous_strides(&shape),
             shape: shape.clone(),
         };
-        let data = decode(bytes, element, &shape, &view).ok_or_else(bad)?;
+        let at = Some((&file, body_at + start));
+        let data = read_view(at, bytes, element, &shape, &view).ok_or_else(bad)?;
         tensors.insert(
             name.clone(),
             HostTensor {
@@ -434,6 +624,7 @@ pub struct Weights {
     /// Floating point type the tensors are converted to.
     pub dtype: DType,
     source: String,
+    keep_half: bool,
 }
 
 impl Weights {
@@ -449,7 +640,18 @@ impl Weights {
             device,
             dtype,
             source: source.into(),
+            keep_half: false,
         }
+    }
+
+    /// Leave half-precision tensors in half precision on the device, where
+    /// the backend widens them each time they are used (MLX only; elsewhere
+    /// this changes nothing). The results are the same and the model takes
+    /// half the memory, at the cost of the conversion on every use: for
+    /// models that run once per sentence or per voice, not per step.
+    pub fn keep_half(mut self) -> Self {
+        self.keep_half = cfg!(feature = "mlx");
+        self
     }
 
     /// Whether a tensor of this name is still unclaimed.
@@ -478,17 +680,22 @@ impl Weights {
 
     /// Claim a tensor on the compute device.
     pub fn tensor(&mut self, name: &str) -> Result<Tensor> {
-        Ok(self.host(name)?.to_tensor(self.device, self.dtype))
+        let host = self.host(name)?;
+        Ok(self.upload(&host))
     }
 
     /// Claim a tensor if it exists.
     pub fn optional(&mut self, name: &str) -> Option<Tensor> {
         let host = self.tensors.remove(name)?;
-        Some(host.to_tensor(self.device, self.dtype))
+        Some(self.upload(&host))
     }
 
     /// Move host data to the compute device with this set's dtype.
     pub fn upload(&self, host: &HostTensor) -> Tensor {
+        #[cfg(feature = "mlx")]
+        if let (true, HostData::F16(half)) = (self.keep_half, &host.data) {
+            return Tensor::from_half_bytes(half.bytes()).view(&host.shape);
+        }
         host.to_tensor(self.device, self.dtype)
     }
 

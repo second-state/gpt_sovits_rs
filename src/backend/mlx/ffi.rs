@@ -311,6 +311,29 @@ extern "C" {
         s: mlx_stream,
     ) -> c_int;
 
+    pub fn mlx_addmm(
+        res: *mut mlx_array,
+        c: mlx_array,
+        a: mlx_array,
+        b: mlx_array,
+        alpha: f32,
+        beta: f32,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn mlx_slice_update(
+        res: *mut mlx_array,
+        src: mlx_array,
+        update: mlx_array,
+        start: *const c_int,
+        start_num: usize,
+        stop: *const c_int,
+        stop_num: usize,
+        strides: *const c_int,
+        strides_num: usize,
+        s: mlx_stream,
+    ) -> c_int;
+
     pub fn mlx_broadcast_to(
         res: *mut mlx_array,
         a: mlx_array,

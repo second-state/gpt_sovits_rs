@@ -9,7 +9,7 @@
 //! weights at load time, on the host.
 
 use crate::error::Result;
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 use crate::weights::{HostTensor, Weights};
 
 /// Fully connected layer.
@@ -51,6 +51,7 @@ impl Linear {
 /// Token embedding table.
 pub struct Embedding {
     weight: Tensor,
+    dtype: DType,
 }
 
 impl Embedding {
@@ -58,12 +59,14 @@ impl Embedding {
     pub fn load(w: &mut Weights, prefix: &str) -> Result<Self> {
         Ok(Self {
             weight: w.tensor(&format!("{prefix}.weight"))?,
+            dtype: w.dtype,
         })
     }
 
-    /// Rows of the table for integer `ids`.
+    /// Rows of the table for integer `ids`, in the model's floating point
+    /// type (the table may be kept narrower, see [`Weights::keep_half`]).
     pub fn forward(&self, ids: &Tensor) -> Tensor {
-        Tensor::embedding(&self.weight, ids)
+        Tensor::embedding(&self.weight, ids).to_dtype(self.dtype)
     }
 
     /// The table, `[entries, dim]`.
@@ -154,76 +157,285 @@ impl ConvConfig {
     }
 }
 
+/// Axis of the channels in the layout a backend's convolutions run in
+/// without copies: `[B, C, T]` for libtorch, `[B, T, C]` for MLX.
+pub const CHANNEL_AXIS: i64 = if cfg!(feature = "mlx") { 2 } else { 1 };
+
+/// `[B, C, T]` to the backend's convolution layout.
+pub fn to_native(x: &Tensor) -> Tensor {
+    if cfg!(feature = "mlx") {
+        x.transpose(1, 2)
+    } else {
+        x.shallow_clone()
+    }
+}
+
+/// The backend's convolution layout back to `[B, C, T]`.
+pub fn from_native(x: &Tensor) -> Tensor {
+    to_native(x)
+}
+
+/// The channel count a convolution is given on this backend. MLX runs a
+/// convolution without first unfolding its input into a `K * C` times larger
+/// buffer only when the channel counts are small or multiples of 16, so a
+/// layer of another width is padded with channels that stay zero.
+pub fn conv_width(channels: i64) -> i64 {
+    if cfg!(feature = "mlx") && channels > 4 && channels % 16 != 0 {
+        (channels / 16 + 1) * 16
+    } else {
+        channels
+    }
+}
+
+/// Zero-pad the first two axes of a `[A, B, K]` weight to `[a, b, K]`.
+fn pad_weight(weight: HostTensor, a: i64, b: i64) -> HostTensor {
+    let (a0, b0, k) = (weight.shape[0], weight.shape[1], weight.shape[2]);
+    if (a0, b0) == (a, b) {
+        return weight;
+    }
+    let values = weight.f32();
+    let mut data = vec![0f32; (a * b * k) as usize];
+    for i in 0..a0 {
+        for j in 0..b0 {
+            let from = ((i * b0 + j) * k) as usize;
+            let to = ((i * b + j) * k) as usize;
+            data[to..to + k as usize].copy_from_slice(&values[from..from + k as usize]);
+        }
+    }
+    HostTensor::new(data, &[a, b, k])
+}
+
+/// Claim `{prefix}.bias`, if the layer has one, zero-padded to `channels`.
+fn padded_bias(w: &mut Weights, prefix: &str, channels: i64) -> Result<Option<Tensor>> {
+    let name = format!("{prefix}.bias");
+    if !w.contains(&name) {
+        return Ok(None);
+    }
+    let bias = w.host(&name)?;
+    let mut data = bias.f32().into_owned();
+    data.resize(channels as usize, 0.0);
+    Ok(Some(w.upload(&HostTensor::new(data, &[channels]))))
+}
+
+/// Reorder the axes of a three-dimensional host tensor.
+#[cfg(feature = "mlx")]
+fn permute(weight: &HostTensor, order: [usize; 3]) -> HostTensor {
+    let from: Vec<usize> = weight.shape.iter().map(|&d| d as usize).collect();
+    let to = [from[order[0]], from[order[1]], from[order[2]]];
+    let values = weight.f32();
+    let mut data = vec![0f32; values.len()];
+    let mut index = [0usize; 3];
+    for (flat, slot) in data.iter_mut().enumerate() {
+        index[order[0]] = flat / (to[1] * to[2]);
+        index[order[1]] = flat / to[2] % to[1];
+        index[order[2]] = flat % to[2];
+        *slot = values[(index[0] * from[1] + index[1]) * from[2] + index[2]];
+    }
+    HostTensor::new(data, &[to[0] as i64, to[1] as i64, to[2] as i64])
+}
+
 /// 1D convolution over `[B, C, T]`.
 pub struct Conv1d {
+    /// In the backend's layout: `[O, C, K]` for libtorch, `[O, K, C]` for MLX.
     weight: Tensor,
     bias: Option<Tensor>,
     config: ConvConfig,
+    out_channels: i64,
+    kernel: i64,
 }
 
 impl Conv1d {
     /// Load `{prefix}.weight` (plain or weight-normalized) and `{prefix}.bias`.
     pub fn load(w: &mut Weights, prefix: &str, config: ConvConfig) -> Result<Self> {
+        Self::load_wide(w, prefix, config, false, false)
+    }
+
+    /// [`Conv1d::load`] with the input channels, the output channels or both
+    /// widened to [`conv_width`]. The added channels have zero weights and
+    /// biases, so a widened layer gives the same values in the original
+    /// channels as long as the added input channels are zero.
+    pub fn load_wide(
+        w: &mut Weights,
+        prefix: &str,
+        config: ConvConfig,
+        widen_in: bool,
+        widen_out: bool,
+    ) -> Result<Self> {
+        let weight = w.weight_host(prefix)?;
+        let width = |channels: i64, widen: bool| match widen {
+            true => conv_width(channels),
+            false => channels,
+        };
+        let out = width(weight.shape[0], widen_out);
+        let per_group = match config.groups {
+            1 => width(weight.shape[1], widen_in),
+            _ => weight.shape[1],
+        };
+        let weight = pad_weight(weight, out, per_group);
+        let kernel = weight.shape[2];
+        #[cfg(feature = "mlx")]
+        let weight = permute(&weight, [0, 2, 1]);
         Ok(Self {
-            weight: w.weight(prefix)?,
-            bias: w.optional(&format!("{prefix}.bias")),
+            weight: w.upload(&weight),
+            bias: padded_bias(w, prefix, out)?,
             config,
+            out_channels: out,
+            kernel,
         })
     }
 
-    /// Build from tensors already on the compute device.
+    /// Build from tensors already on the compute device, the weight in
+    /// PyTorch's `[O, C, K]` layout.
     pub fn from_tensors(weight: Tensor, bias: Option<Tensor>, config: ConvConfig) -> Self {
+        let size = weight.size();
+        #[cfg(feature = "mlx")]
+        let weight = weight.transpose(1, 2).packed();
         Self {
             weight,
             bias,
             config,
+            out_channels: size[0],
+            kernel: size[2],
         }
     }
 
-    /// Apply the convolution.
-    pub fn forward(&self, x: &Tensor) -> Tensor {
-        x.conv1d(
+    fn convolve(&self, x: &Tensor) -> Tensor {
+        x.conv1d_native(
             &self.weight,
-            self.bias.as_ref(),
-            &[self.config.stride],
-            &[self.config.padding],
-            &[self.config.dilation],
+            self.config.stride,
+            self.config.padding,
+            self.config.dilation,
             self.config.groups,
         )
     }
 
+    /// The bias shaped to broadcast over the backend's layout.
+    #[cfg(feature = "tch-backend")]
+    fn bias_native(bias: &Tensor) -> Tensor {
+        bias.view(&[1, -1, 1])
+    }
+
+    /// Apply the convolution to `[B, C, T]`.
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        from_native(&self.forward_native(&to_native(x)))
+    }
+
+    /// Apply the convolution to a tensor in the backend's layout (see
+    /// [`to_native`]) and return the result in that layout.
+    pub fn forward_native(&self, x: &Tensor) -> Tensor {
+        let y = self.convolve(x);
+        match &self.bias {
+            #[cfg(feature = "tch-backend")]
+            Some(bias) => y + Self::bias_native(bias),
+            #[cfg(feature = "mlx")]
+            Some(bias) => &y + bias,
+            None => y,
+        }
+    }
+
+    /// [`Conv1d::forward_native`] followed by a leaky ReLU.
+    pub fn forward_native_leaky_relu(&self, x: &Tensor, slope: f64) -> Tensor {
+        #[cfg(feature = "mlx")]
+        if let Some(bias) = &self.bias {
+            return self.convolve(x).bias_leaky_relu(bias, slope);
+        }
+        self.forward_native(x).leaky_relu(slope)
+    }
+
+    /// [`Conv1d::forward_native`] plus `residual`, a tensor of the output's shape.
+    pub fn forward_native_plus(&self, x: &Tensor, residual: &Tensor) -> Tensor {
+        #[cfg(feature = "mlx")]
+        if let Some(bias) = &self.bias {
+            return self.convolve(x).bias_add(bias, residual);
+        }
+        self.forward_native(x) + residual
+    }
+
     /// Number of output channels.
     pub fn out_channels(&self) -> i64 {
-        self.weight.size()[0]
+        self.out_channels
     }
 
     /// Kernel length.
     pub fn kernel_size(&self) -> i64 {
-        self.weight.size()[2]
+        self.kernel
     }
 }
 
 /// 1D transposed convolution over `[B, C, T]`.
 pub struct ConvTranspose1d {
+    /// libtorch: PyTorch's `[C_in, C_out, K]`. MLX: the weight of the
+    /// equivalent plain convolution (see [`ConvTranspose1d::load_wide`]), or
+    /// `[C_out, K, C_in]` where there is none.
     weight: Tensor,
     bias: Option<Tensor>,
     stride: i64,
     padding: i64,
+    kernel: i64,
+    out_channels: i64,
 }
 
 impl ConvTranspose1d {
     /// Load `{prefix}.weight` (plain or weight-normalized) and `{prefix}.bias`.
     pub fn load(w: &mut Weights, prefix: &str, stride: i64, padding: i64) -> Result<Self> {
+        Self::load_wide(w, prefix, stride, padding, false, false)
+    }
+
+    /// [`ConvTranspose1d::load`] with channels widened as in
+    /// [`Conv1d::load_wide`].
+    ///
+    /// MLX computes a transposed convolution by spreading the input out with
+    /// zeros and unfolding the result, which is slow and needs a buffer
+    /// `K * C` times the output. When the kernel length is a multiple of the
+    /// stride `s`, the same result comes from a plain convolution with `K / s`
+    /// taps that writes the `s` output samples of every input frame as `s`
+    /// groups of channels. On MLX the weight is stored in that form:
+    /// `w2[r * O + o, t, c] = w[c, o, r + (K / s - 1 - t) * s]`.
+    pub fn load_wide(
+        w: &mut Weights,
+        prefix: &str,
+        stride: i64,
+        padding: i64,
+        widen_in: bool,
+        widen_out: bool,
+    ) -> Result<Self> {
+        let weight = w.weight_host(prefix)?;
+        let width = |channels: i64, widen: bool| match widen {
+            true => conv_width(channels),
+            false => channels,
+        };
+        let (inputs, out) = (
+            width(weight.shape[0], widen_in),
+            width(weight.shape[1], widen_out),
+        );
+        let weight = pad_weight(weight, inputs, out);
+        let kernel = weight.shape[2];
+        #[cfg(feature = "mlx")]
+        let weight = if kernel % stride == 0 {
+            sub_pixel_weight(&weight, stride)
+        } else {
+            permute(&weight, [1, 2, 0])
+        };
         Ok(Self {
-            weight: w.weight(prefix)?,
-            bias: w.optional(&format!("{prefix}.bias")),
+            weight: w.upload(&weight),
+            bias: padded_bias(w, prefix, out)?,
             stride,
             padding,
+            kernel,
+            out_channels: out,
         })
     }
 
-    /// Apply the transposed convolution.
+    /// Apply the transposed convolution to `[B, C, T]`.
     pub fn forward(&self, x: &Tensor) -> Tensor {
+        from_native(&self.forward_native(&to_native(x)))
+    }
+
+    /// Apply the transposed convolution in the backend's layout (see
+    /// [`to_native`]).
+    #[cfg(feature = "tch-backend")]
+    pub fn forward_native(&self, x: &Tensor) -> Tensor {
+        let _ = (self.kernel, self.out_channels);
         x.conv_transpose1d(
             &self.weight,
             self.bias.as_ref(),
@@ -234,6 +446,56 @@ impl ConvTranspose1d {
             &[1],
         )
     }
+
+    /// Apply the transposed convolution in the backend's layout (see
+    /// [`to_native`]).
+    #[cfg(feature = "mlx")]
+    pub fn forward_native(&self, x: &Tensor) -> Tensor {
+        let y = if self.kernel % self.stride == 0 {
+            let (s, taps) = (self.stride, self.kernel / self.stride);
+            // [B, L + taps - 1, s * O]: the s samples of each frame side by
+            // side, which in memory is already the upsampled sequence.
+            let z = x.conv1d_native(&self.weight, 1, taps - 1, 1, 1);
+            let size = z.size();
+            let length = (x.size()[1] - 1) * s - 2 * self.padding + self.kernel;
+            z.reshape(&[size[0], size[1] * s, self.out_channels])
+                .narrow(1, self.padding, length)
+        } else {
+            x.conv_transpose1d_native(&self.weight, self.stride, self.padding)
+        };
+        match &self.bias {
+            Some(bias) => &y + bias,
+            None => y,
+        }
+    }
+}
+
+/// The weight of the plain convolution that equals a transposed convolution
+/// of stride `s` whose kernel length is a multiple of `s`: PyTorch's
+/// `[C_in, C_out, K]` to MLX's `[s * C_out, K / s, C_in]`.
+#[cfg(feature = "mlx")]
+fn sub_pixel_weight(weight: &HostTensor, stride: i64) -> HostTensor {
+    let (inputs, out, kernel) = (
+        weight.shape[0] as usize,
+        weight.shape[1] as usize,
+        weight.shape[2] as usize,
+    );
+    let s = stride as usize;
+    let taps = kernel / s;
+    let values = weight.f32();
+    let mut data = vec![0f32; s * out * taps * inputs];
+    for phase in 0..s {
+        for o in 0..out {
+            for tap in 0..taps {
+                let k = phase + (taps - 1 - tap) * s;
+                let row = ((phase * out + o) * taps + tap) * inputs;
+                for c in 0..inputs {
+                    data[row + c] = values[(c * out + o) * kernel + k];
+                }
+            }
+        }
+    }
+    HostTensor::new(data, &[(s * out) as i64, taps as i64, inputs as i64])
 }
 
 /// 2D convolution over `[B, C, H, W]`.
