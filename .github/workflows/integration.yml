@@ -12,13 +12,15 @@ jobs:
           - os: ubuntu-latest
             name: Linux x86_64 (tch)
             backend: tch
-            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-2.7.1.tar.gz
-            libtorch-archive: libtorch.tar.gz
+            libtorch-url: https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-2.16.0%2Bcpu.zip
+            libtorch-archive: libtorch.zip
           - os: ubuntu-24.04-arm
             name: Linux ARM64 (tch)
             backend: tch
-            libtorch-url: https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-aarch64-2.7.1.tar.gz
-            libtorch-archive: libtorch.tar.gz
+            # PyTorch publishes no libtorch archive for Linux ARM64: its CPU
+            # wheel holds the same lib/ and include/ folders.
+            libtorch-url: https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl
+            libtorch-archive: libtorch.zip
           - os: macos-latest
             name: macOS ARM64 (MLX)
             backend: mlx
@@ -55,6 +57,7 @@ jobs:
           else
             tar xzf ${{ matrix.libtorch-archive }}
           fi
+          if [ -d torch ]; then mv torch libtorch; fi
 
       - name: Set linker rpath-link (Linux only)
         if: runner.os == 'Linux' && matrix.backend == 'tch'

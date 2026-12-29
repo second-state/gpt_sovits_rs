@@ -11,11 +11,11 @@ categories = ["multimedia::audio", "science"]
 exclude = ["models/", "*.wav", ".DS_Store", "mlx-c/", "resource/mini-bart-g2p.pt"]
 
 [dependencies]
-# PyTorch bindings via libtorch (0.20 for PyTorch 2.7.1 compatibility)
+# PyTorch bindings via libtorch (0.28 is made for PyTorch 2.16)
 # Only used with the tch-backend feature
-tch = { version = "0.20", optional = true }
+tch = { version = "0.28", optional = true }
 # Exposes libtorch's resolved library directory to build.rs.
-torch-sys = { version = "0.20", optional = true }
+torch-sys = { version = "0.28", optional = true }
 
 # Text frontend
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }

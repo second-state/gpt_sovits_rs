@@ -28,7 +28,7 @@ All versions share the text-to-semantic model `s1v3.ckpt`, CNHuBERT, the Chinese
 ## Build & Run
 
 ```bash
-# tch backend (default) — requires libtorch or PyTorch
+# tch backend (default) — requires libtorch or PyTorch 2.16 (what tch 0.28 is made for)
 export LIBTORCH_USE_PYTORCH=1
 cargo build --release
 
@@ -202,7 +202,7 @@ All three workflows are manual (`workflow_dispatch`). Nothing runs automatically
 
 - **`.github/workflows/ci.yml`** — builds the library, binaries and examples and runs the unit tests on Linux x86_64, Linux ARM64 (tch) and macOS ARM64 (MLX). No model downloads.
 - **`.github/workflows/integration.yml`** — downloads `v2ProPlus` and `v5turbo`, then runs `tts`, `voice_clone` and the API server on the same three platforms.
-- **`.github/workflows/release.yml`** — takes a release tag as input. Builds five targets (Linux x86_64, x86_64 CUDA, ARM64, ARM64 CUDA, macOS ARM64), uploads a zip of each (binaries, `voices/`, `reference_audio/`, and libtorch or the MLX Metal library) to the existing GitHub release of that tag, then publishes the crate to crates.io.
+- **`.github/workflows/release.yml`** — takes a release tag as input. Builds five targets (Linux x86_64, x86_64 CUDA, ARM64, ARM64 CUDA, macOS ARM64), uploads a zip of each (binaries, `voices/`, `reference_audio/`, and libtorch or the MLX Metal library) to the existing GitHub release of that tag, then publishes the crate to crates.io. The Linux targets take libtorch from `second-state/libtorch-releases` tag `v2.16.0`, which has to exist before a release; `ci.yml` and `integration.yml` use PyTorch's own x86_64 archive and ARM64 CPU wheel.
 
 To release a version: set `version` in `Cargo.toml`, merge, create the GitHub release with tag `v<version>`, then run the Release workflow with that tag.
 
